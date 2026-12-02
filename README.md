@@ -83,7 +83,8 @@ The product surface is the CLI. No desktop wrapper, no Electron, no browser in t
 - Persists session state and event logs in the product home, one folder per workspace.
 - Exposes machine-readable JSON and NDJSON for automation.
 - Spawns child agents with explicit parent/child lineage and optional git worktrees.
-- Uses MiniMax by default, with OpenAI, Anthropic, OpenRouter, Alibaba DashScope, and custom endpoint support.
+- Uses MiniMax by default, with Command Code, OpenAI, Anthropic, OpenRouter, Alibaba DashScope, and custom endpoint support.
+- Supports raw completion mode (`nca run --raw`) for prompt testing, copy sweeps, and multi-model A/B comparisons with zero agent prompt overhead.
 - Loads built-in tools plus optional MCP tools from config, over stdio or HTTP.
 - Sends **native multimodal** (text + image) messages to MiniMax and other vision-capable models.
 - Auto-summarizes long conversations to prevent token overflow.
@@ -192,7 +193,7 @@ The main interface is designed to feel like a serious terminal tool, not a toy o
 | Command | Purpose |
 |---|---|
 | `nca` | Start the default interactive experience. Auto-resumes the last session unless `--no-resume` is used. |
-| `nca run --prompt ...` | Run one task in the foreground. |
+| `nca run --prompt ...` | Run one task in the foreground (or pass `--raw` for direct prompt/copy completions without agent overhead). |
 | `nca spawn --prompt ...` | Start a detached session and return immediately. |
 | `nca resume <session_id>` | Resume a saved session. |
 | `nca attach <session_id>` | Attach to a running session over IPC. |
@@ -200,7 +201,8 @@ The main interface is designed to feel like a serious terminal tool, not a toy o
 | `nca status <session_id>` | Show session status and metadata. |
 | `nca cancel <session_id>` | Mark a detached session as cancelled. |
 | `nca sessions` | List saved sessions, with filters like `--status`, `--since-hours`, and `--search`. |
-| `nca models` | Show configured models and provider-facing defaults. |
+| `nca models` | Show configured models, or pass `--provider <name> [--grep <text>]` to inspect live catalogs with plan-blocked status. |
+| `nca check-leaks <path>` | Scan a file or directory for accidentally leaked API keys or secrets. |
 | `nca doctor` | Check provider readiness, skills, and memory/config paths. |
 | `nca config` | Print effective config and resolved paths. |
 | `nca memory list\|add` | Inspect or append workspace memory notes. |
@@ -354,16 +356,52 @@ The default is `on`: every provider request is fitted to the model window, so a 
 
 ## Providers
 
-MiniMax is the default provider path. The codebase also supports OpenAI, Anthropic, OpenRouter, and Alibaba DashScope, so the project can stay MiniMax-first without boxing itself into one provider forever.
+MiniMax is the default provider path. The codebase also supports Command Code (`commandcode.ai`), OpenAI, Anthropic, OpenRouter, and Alibaba DashScope, so the project can stay MiniMax-first without boxing itself into one provider forever.
 
 Typical environment variables:
 
 - `MINIMAX_API_KEY`
+- `COMMAND_CODE_API_KEY` (env-only; never written to config, logs, or output)
 - `OPENAI_API_KEY`
 - `ANTHROPIC_API_KEY`
 - `OPENROUTER_API_KEY`
 - `DASHSCOPE_API_KEY` (or `ALIBABA_API_KEY`)
 - `CUSTOM_PROVIDER_API_KEY` (for custom endpoints)
+
+### Command Code (`commandcode`) & Raw Mode
+
+Use the built-in **Command Code** provider with `COMMAND_CODE_API_KEY` in your environment. Non-Claude models route to `/provider/v1/chat/completions`, Claude models route automatically to `/provider/v1/messages`, `Qwen/Qwen4-Max` defaults to `max_tokens >= 12000` and `reasoning_effort = "low"`, `403 MODEL_NOT_IN_PLAN` responses are cached and flagged in `nca models`, and requests send an `nca/<version>` `User-Agent`.
+
+```bash
+export COMMAND_CODE_API_KEY="your-command-code-key"
+
+# Discover live models and filter by name (flags cached plan-blocked models)
+nca models --provider commandcode --grep gemini
+
+# Single raw completion (no agent system prompt, no workspace context, no tools)
+nca run --raw --provider commandcode -m google/gemini-3.8-flash \
+  --system brief.md "Write 5 concise landing-page headlines."
+
+# Multi-model A/B sweep with per-model output files, JSONL cost log, and budget cap
+nca run --raw --provider commandcode \
+  --system brief.md \
+  --max-tokens 16000 \
+  --reasoning-effort low \
+  --temperature 0.5 \
+  -m google/gemini-3.8-flash \
+  -m Qwen/Qwen4-Max \
+  --out results/ \
+  --log results/calls.jsonl \
+  --max-cost 0.50 \
+  "Draft launch copy for the CLI release."
+
+# Replay an OpenAI-style messages payload JSON file
+nca run --raw --provider commandcode -p payload.json -m google/gemini-3.8-flash
+
+# Scan output directory before sharing or committing
+nca check-leaks results/
+```
+
 ### Custom Endpoints
 
 Use `/connect` in the TUI (or the command palette) to pick a provider, enter an API key, and optionally add a custom OpenAI-compatible or Anthropic-compatible endpoint. Legacy aliases `/provider`, `/apikey`, and `/custom` still resolve to the same flow.

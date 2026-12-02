@@ -1,6 +1,6 @@
 # Providers
 
-nca supports six LLM provider backends. You can switch between them at any time via config, environment variables, or the interactive `/connect` and `/provider` commands.
+nca supports seven LLM provider backends. You can switch between them at any time via config, environment variables, or the interactive `/connect` and `/provider` commands.
 
 ## Supported Providers
 
@@ -11,6 +11,7 @@ nca supports six LLM provider backends. You can switch between them at any time 
 | **OpenAI** | `gpt-6-luna` | OpenAI Chat | Standard OpenAI chat completions API. |
 | **OpenRouter** | `openai/gpt-6-luna` | OpenAI-compatible | Aggregator providing access to 100+ models from multiple providers. |
 | **Alibaba** | `qwen2.5-coder-32b-instruct` | OpenAI-compatible | Alibaba Cloud DashScope API for Qwen series models. |
+| **CommandCode** | `google/gemini-3.8-flash` | OpenAI + Anthropic (`/messages`) | Built-in `commandcode.ai` router with env-only `COMMAND_CODE_API_KEY`, automatic Claude `/messages` routing, reasoning defaults, and plan-blocked caching. |
 | **Custom** | `custom-model` | OpenAI-compatible or Anthropic-compatible | Bring your own endpoint and choose the wire protocol. |
 ## MiniMax (Default)
 
@@ -159,6 +160,58 @@ Common models:
 - `qwen-max`
 - `qwen-turbo`
 
+## Command Code (`commandcode`)
+
+Built-in provider for [commandcode.ai](https://commandcode.ai).
+
+### Setup
+
+Command Code keys are **environment-only** and are never written to config files, logs, or output:
+
+```bash
+export COMMAND_CODE_API_KEY="your-command-code-key"
+```
+
+Minimal workspace or global config:
+
+```toml
+[provider]
+name = "commandcode"
+model = "google/gemini-3.8-flash"
+```
+
+Or with explicit provider table options:
+
+```toml
+[provider]
+default = "commandcode"
+
+[provider.commandcode]
+api_key_env = "COMMAND_CODE_API_KEY"
+base_url = "https://api.commandcode.ai/provider/v1"
+model = "google/gemini-3.8-flash"
+# Optional defaults:
+# temperature = 0.7
+# top_p = 0.9
+# reasoning_effort = "low"
+```
+
+### Routing & Defaults
+
+- **Endpoint routing**: OpenAI, Google Gemini, Qwen, DeepSeek, and other models route to `POST /provider/v1/chat/completions`. Claude models (`claude-*`, `anthropic/claude-*`) route automatically to `POST /provider/v1/messages` with `x-api-key` and `anthropic-version` headers.
+- **Reasoning defaults**: `Qwen/Qwen4-Max` (and similar reasoning-heavy models) default to `max_tokens >= 12000` and `reasoning_effort = "low"` unless overridden, preventing hidden reasoning from consuming the entire token budget.
+- **Parameter fallback**: If an upstream model rejects optional parameters with HTTP 400, `nca` automatically drops unsupported parameters in order (`reasoning_effort` → `top_p` → `temperature`) and retries.
+- **Plan-blocked models**: HTTP `403 MODEL_NOT_IN_PLAN` (for example `google/gemini-4-neon` or `google/gemini-4-carbon` on non-Pro plans) returns a clear, non-retryable error and caches the blocked model for 24 hours so `nca models --provider commandcode` marks it `[PLAN-BLOCKED]`.
+- **Cloudflare compatibility**: Every request sends an `nca/<version>` `User-Agent` header to avoid Cloudflare error 1010.
+
+### Model Discovery
+
+```bash
+nca models --provider commandcode
+nca models --provider commandcode --grep gemini
+nca models --provider commandcode --json
+```
+
 ## Custom Provider
 
 Use the custom provider when you want `nca` to talk to a non-built-in endpoint such as a self-hosted gateway or a third-party OpenAI-compatible / Anthropic-compatible service.
@@ -290,6 +343,7 @@ The default environment variable names are:
 | OpenAI | `OPENAI_API_KEY` |
 | OpenRouter | `OPENROUTER_API_KEY` |
 | Alibaba | `DASHSCOPE_API_KEY` (or `ALIBABA_API_KEY`) |
+| CommandCode | `COMMAND_CODE_API_KEY` (env-only; never written to config) |
 | Custom | `CUSTOM_PROVIDER_API_KEY` |
 You can change the environment variable name via `api_key_env` in config.
 
