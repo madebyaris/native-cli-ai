@@ -128,7 +128,10 @@ pub async fn materialize_minimax_user_images(
             continue;
         };
 
-        if !parts.iter().any(|p| matches!(p, ContentPart::Image { .. })) {
+        if !parts
+            .iter()
+            .any(|p| matches!(p, ContentPart::Image { .. } | ContentPart::ImageUrl { .. }))
+        {
             out.push(msg.clone());
             continue;
         }
@@ -181,6 +184,22 @@ pub async fn materialize_minimax_user_images(
                     let analysis =
                         coding_plan_vlm(client, api_origin, api_key, &prompt, &data_url).await?;
 
+                    sections.push(format!(
+                        "### Attached image {img_index} (MiniMax vision /v1/coding_plan/vlm)\n{analysis}"
+                    ));
+                }
+                ContentPart::ImageUrl { url } => {
+                    img_index += 1;
+                    let prompt = if base_prompt.is_empty() {
+                        "Describe this image in detail. Focus on any text, UI, diagrams, and errors relevant to software development."
+                            .to_string()
+                    } else {
+                        format!(
+                            "{base_prompt}\n\n(Image {img_index}: analyze the attached screenshot or image in the context of the question above.)"
+                        )
+                    };
+                    let analysis =
+                        coding_plan_vlm(client, api_origin, api_key, &prompt, url).await?;
                     sections.push(format!(
                         "### Attached image {img_index} (MiniMax vision /v1/coding_plan/vlm)\n{analysis}"
                     ));

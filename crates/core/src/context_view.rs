@@ -106,7 +106,7 @@ fn message_text(message: &Message) -> String {
             .iter()
             .filter_map(|p| match p {
                 ContentPart::Text { text } => Some(text.as_str()),
-                ContentPart::Image { .. } => None,
+                ContentPart::Image { .. } | ContentPart::ImageUrl { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -520,7 +520,12 @@ fn replace_text(message: &mut Message, text: String) {
             rebuilt.extend(
                 parts
                     .iter()
-                    .filter(|part| matches!(part, ContentPart::Image { .. }))
+                    .filter(|part| {
+                        matches!(
+                            part,
+                            ContentPart::Image { .. } | ContentPart::ImageUrl { .. }
+                        )
+                    })
                     .cloned(),
             );
             MessageContent::Parts(rebuilt)

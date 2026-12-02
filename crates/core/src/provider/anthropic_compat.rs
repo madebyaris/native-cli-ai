@@ -467,6 +467,42 @@ fn user_content_value(
                             }
                         }));
                     }
+                    ContentPart::ImageUrl { url } => {
+                        if let Some(rest) = url
+                            .strip_prefix("data:")
+                            .or_else(|| url.strip_prefix("DATA:"))
+                        {
+                            let Some((meta, data)) = rest.split_once(',') else {
+                                return Err(ProviderError::RequestFailed(
+                                    "invalid data: image_url (missing comma separator)".into(),
+                                ));
+                            };
+                            let Some(media_type) = meta
+                                .strip_suffix(";base64")
+                                .or_else(|| meta.strip_suffix(";BASE64"))
+                            else {
+                                return Err(ProviderError::RequestFailed(
+                                    "data: image_url for /messages must be base64-encoded".into(),
+                                ));
+                            };
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": data,
+                                }
+                            }));
+                        } else {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "url",
+                                    "url": url,
+                                }
+                            }));
+                        }
+                    }
                 }
             }
             Ok(Value::Array(blocks))

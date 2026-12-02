@@ -300,11 +300,19 @@ fn parse_message_content(val: &Value, idx: usize) -> Result<MessageContent, RawE
                         .get("image_url")
                         .and_then(|u| u.get("url").or(Some(u)))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    parsed.push(ContentPart::Image {
-                        media_type: "image/png".into(),
-                        path: url,
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let lower = url.to_ascii_lowercase();
+                    if !(lower.starts_with("http://")
+                        || lower.starts_with("https://")
+                        || lower.starts_with("data:"))
+                    {
+                        return Err(RawError::InvalidInput(format!(
+                            "messages[{idx}] image_url must be an http://, https://, or data: URL"
+                        )));
+                    }
+                    parsed.push(ContentPart::ImageUrl {
+                        url: url.to_string(),
                     });
                 }
                 _ => {
@@ -548,10 +556,17 @@ pub async fn run_raw_completions(
     for model in &cfg.models {
         let started = Instant::now();
         let timestamp = Utc::now().to_rfc3339();
+        let initial_max = effective_initial_max_tokens(
+            cfg.provider_kind,
+            model,
+            &cfg.options,
+            cfg.default_max_tokens,
+        );
 
-        // Check cumulative --max-cost cap before sending this model's request.
+        // Check cumulative --max-cost cap before sending this model's request
+        // (estimated input cost + worst-case output cost using max_tokens).
         if let Some(limit) = cfg.max_cost_usd {
-            let min_input_cost =
+            let estimated_call_cost =
                 price_for_provider(Some(cfg.provider_kind), model, &cfg.price_overrides)
                     .map(|p| {
                         estimate_call_cost_usd(
@@ -559,14 +574,14 @@ pub async fn run_raw_completions(
                                 input: estimated_input,
                                 cached_input: 0,
                                 cache_write_input: 0,
-                                output: 0,
+                                output: u64::from(initial_max),
                             },
                             &p,
                         )
                     })
                     .unwrap_or(0.0);
 
-            if total_cost_usd >= limit || (total_cost_usd + min_input_cost) > limit {
+            if total_cost_usd >= limit || (total_cost_usd + estimated_call_cost) > limit {
                 budget_exceeded = true;
                 let record = RawCallRecord {
                     timestamp,
@@ -587,7 +602,7 @@ pub async fn run_raw_completions(
                     cost_source: "estimated".into(),
                     output_file: None,
                     error: Some(format!(
-                        "stopped before calling `{model}`: spent ${total_cost_usd:.4} (plus min input ${min_input_cost:.4}) exceeds --max-cost ${limit:.4}"
+                        "stopped before calling `{model}`: spent ${total_cost_usd:.4} plus estimated call cost ${estimated_call_cost:.4} (input~{estimated_input}, max_tokens={initial_max}) exceeds --max-cost ${limit:.4}"
                     )),
                 };
                 if let Some(log_path) = &cfg.log_path {
@@ -601,12 +616,6 @@ pub async fn run_raw_completions(
             }
         }
 
-        let initial_max = effective_initial_max_tokens(
-            cfg.provider_kind,
-            model,
-            &cfg.options,
-            cfg.default_max_tokens,
-        );
         let mut call_opts = cfg.options.clone();
         call_opts.max_tokens = Some(initial_max);
 
@@ -708,21 +717,35 @@ pub async fn run_raw_completions(
                         "empty_reply"
                     };
 
-                    // Respect --max-cost before spending on a retry.
-                    let budget_blocks_retry = cfg
-                        .max_cost_usd
-                        .is_some_and(|limit| total_cost_usd >= limit);
+                    // Respect --max-cost before spending on a retry (include doubled max_tokens output estimate).
+                    let doubled = initial_max.saturating_mul(2).min(MAX_DOUBLED_TOKENS);
+                    let retry_estimated_cost =
+                        price_for_provider(Some(cfg.provider_kind), model, &cfg.price_overrides)
+                            .map(|p| {
+                                estimate_call_cost_usd(
+                                    TokenUsage {
+                                        input: estimated_input,
+                                        cached_input: 0,
+                                        cache_write_input: 0,
+                                        output: u64::from(doubled),
+                                    },
+                                    &p,
+                                )
+                            })
+                            .unwrap_or(0.0);
+                    let budget_blocks_retry = cfg.max_cost_usd.is_some_and(|limit| {
+                        total_cost_usd >= limit || (total_cost_usd + retry_estimated_cost) > limit
+                    });
 
                     if budget_blocks_retry {
                         budget_exceeded = true;
                         final_status = "budget_exceeded".into();
                         final_error = Some(format!(
-                            "needed retry ({reason}) for `{model}` but cumulative cost ${total_cost_usd:.4} reached --max-cost"
+                            "needed retry ({reason}) for `{model}` but spent ${total_cost_usd:.4} plus estimated retry cost ${retry_estimated_cost:.4} (max_tokens={doubled}) exceeds --max-cost"
                         ));
                     } else {
                         retries = 1;
                         retry_reason = Some(reason.to_string());
-                        let doubled = initial_max.saturating_mul(2).min(MAX_DOUBLED_TOKENS);
                         let mut retry_opts = call_opts.clone();
                         retry_opts.max_tokens = Some(doubled);
 
@@ -764,12 +787,21 @@ pub async fn run_raw_completions(
                                 }
                                 final_text = second_out.text;
                                 final_finish = second_out.finish_reason;
-                                if final_text.trim().is_empty() {
-                                    final_status = "error".into();
-                                    final_error = Some(format!(
-                                        "provider returned empty response for `{model}` after retry with max_tokens={doubled} (finish_reason={:?})",
-                                        final_finish
-                                    ));
+                                if final_text.trim().is_empty()
+                                    || is_length_finish(final_finish.as_deref())
+                                {
+                                    final_status = "truncated".into();
+                                    final_error = Some(if final_text.trim().is_empty() {
+                                        format!(
+                                            "provider returned empty response for `{model}` after retry with max_tokens={doubled} (finish_reason={:?})",
+                                            final_finish
+                                        )
+                                    } else {
+                                        format!(
+                                            "provider response for `{model}` remained truncated (finish_reason={:?}) after retry with max_tokens={doubled}",
+                                            final_finish
+                                        )
+                                    });
                                 }
                             }
                             Err(err) => {
@@ -1021,7 +1053,7 @@ mod tests {
 
         let summary = run_raw_completions(&provider, &cfg).await.expect("raw run");
         assert!(summary.has_failures());
-        assert_eq!(summary.results[0].record.status, "error");
+        assert_eq!(summary.results[0].record.status, "truncated");
         assert!(
             summary.results[0]
                 .record
@@ -1133,5 +1165,185 @@ mod tests {
             "secret leaked into JSONL log: {log_text}"
         );
         assert!(log_text.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn raw_mode_marks_truncated_when_still_length_after_retry_and_logs_it() {
+        let tmp = tempdir().expect("tempdir");
+        let log_file = tmp.path().join("calls.jsonl");
+        let cut1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Part 1...\"},\"index\":0,\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":500}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let cut2 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Part 1 + Part 2...\"},\"index\":0,\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":1000}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, captured) = spawn_sequence_server(vec![
+            MockHttpResponse::sse(200, cut1),
+            MockHttpResponse::sse(200, cut2),
+        ]);
+        let provider = mock_cc_provider(base_url, tmp.path());
+
+        let mut cfg = RawRunConfig::new(
+            ProviderKind::CommandCode,
+            vec!["google/gemini-3.8-flash".into()],
+            vec![Message::user("Write a huge essay")],
+            500,
+        );
+        cfg.options.max_tokens = Some(500);
+        cfg.log_path = Some(log_file.clone());
+        cfg.retry_base_delay = Duration::from_millis(1);
+
+        let summary = run_raw_completions(&provider, &cfg).await.expect("raw run");
+        assert!(summary.has_failures());
+        assert_eq!(summary.results[0].record.status, "truncated");
+        assert_eq!(summary.results[0].record.retries, 1);
+        assert_eq!(
+            summary.results[0].record.finish_reason.as_deref(),
+            Some("length")
+        );
+        assert!(
+            summary.results[0]
+                .record
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("remained truncated")
+        );
+        assert_eq!(captured.lock().expect("lock").len(), 2);
+
+        let log_lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .expect("read log")
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(log_lines.len(), 1);
+        let rec: RawCallRecord = serde_json::from_str(&log_lines[0]).expect("parse log line");
+        assert_eq!(rec.status, "truncated");
+        assert_eq!(rec.finish_reason.as_deref(), Some("length"));
+    }
+
+    #[tokio::test]
+    async fn raw_mode_max_cost_preflight_includes_output_token_estimate() {
+        let tmp = tempdir().expect("tempdir");
+        let log_file = tmp.path().join("calls.jsonl");
+        let ok_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Should never run\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, captured) = spawn_sequence_server(vec![MockHttpResponse::sse(200, ok_sse)]);
+        let provider = mock_cc_provider(base_url, tmp.path());
+
+        // google/gemini-3.8-flash is $1.50/M input and $7.50/M output.
+        // Tiny prompt input cost is ~$0.000002, but 10,000 max_tokens output is $0.075 > $0.05 cap.
+        let mut cfg = RawRunConfig::new(
+            ProviderKind::CommandCode,
+            vec!["google/gemini-3.8-flash".into()],
+            vec![Message::user("hi")],
+            10_000,
+        );
+        cfg.options.max_tokens = Some(10_000);
+        cfg.max_cost_usd = Some(0.05);
+        cfg.log_path = Some(log_file.clone());
+        cfg.retry_base_delay = Duration::from_millis(1);
+
+        let summary = run_raw_completions(&provider, &cfg).await.expect("raw run");
+        assert!(summary.budget_exceeded);
+        assert!(summary.has_failures());
+        assert_eq!(captured.lock().expect("lock").len(), 0);
+        assert_eq!(summary.results[0].record.status, "budget_exceeded");
+        assert!(
+            summary.results[0]
+                .record
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("max_tokens=10000")
+        );
+
+        let log_line = std::fs::read_to_string(&log_file).expect("read log");
+        let rec: RawCallRecord = serde_json::from_str(log_line.trim()).expect("parse log");
+        assert_eq!(rec.status, "budget_exceeded");
+    }
+
+    #[tokio::test]
+    async fn raw_mode_image_url_passes_http_and_data_urls_through_without_reading_disk() {
+        let tmp = tempdir().expect("tempdir");
+        let payload_json = r#"{
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Compare these images"},
+                        {"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+                    ]
+                }
+            ]
+        }"#;
+        let payload = parse_payload_json(payload_json).expect("parse image_url payload");
+
+        // Local paths must never be accepted as image_url.
+        let bad_payload = r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"/etc/passwd"}}]}]}"#;
+        assert!(parse_payload_json(bad_payload).is_err());
+
+        let openai_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OpenAI saw URLs\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let anthropic_sse = concat!(
+            "event: message_start\n",
+            "data: {\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"delta\":{\"type\":\"text_delta\",\"text\":\"Claude saw URLs\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n"
+        );
+        let (base_url, captured) = spawn_sequence_server(vec![
+            MockHttpResponse::sse(200, openai_sse),
+            MockHttpResponse::sse(200, anthropic_sse),
+        ]);
+        let provider = mock_cc_provider(base_url, tmp.path());
+
+        let mut cfg = RawRunConfig::new(
+            ProviderKind::CommandCode,
+            vec!["google/gemini-3.8-flash".into(), "claude-sonnet-4-6".into()],
+            payload.messages,
+            1024,
+        );
+        // Point workspace_root to a non-existent directory so any local fs::read would fail.
+        cfg.workspace_root = tmp.path().join("does-not-exist");
+        cfg.retry_base_delay = Duration::from_millis(1);
+
+        let summary = run_raw_completions(&provider, &cfg).await.expect("raw run");
+        assert!(!summary.has_failures());
+        assert_eq!(summary.results[0].text, "OpenAI saw URLs");
+        assert_eq!(summary.results[1].text, "Claude saw URLs");
+
+        let reqs = captured.lock().expect("lock");
+        assert_eq!(reqs.len(), 2);
+
+        let openai_content = &reqs[0].json_body()["messages"][0]["content"];
+        assert_eq!(
+            openai_content[1]["image_url"]["url"],
+            "https://example.com/chart.png"
+        );
+        assert_eq!(
+            openai_content[2]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        let anthropic_content = &reqs[1].json_body()["messages"][0]["content"];
+        assert_eq!(anthropic_content[1]["source"]["type"], "url");
+        assert_eq!(
+            anthropic_content[1]["source"]["url"],
+            "https://example.com/chart.png"
+        );
+        assert_eq!(anthropic_content[2]["source"]["type"], "base64");
+        assert_eq!(anthropic_content[2]["source"]["media_type"], "image/png");
+        assert_eq!(anthropic_content[2]["source"]["data"], "iVBORw0KGgo=");
     }
 }
