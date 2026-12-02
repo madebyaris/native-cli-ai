@@ -17,6 +17,8 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound for one request, including a slow tool call.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Short bound for best-effort session teardown so expired search deadlines still send DELETE.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ERROR_BODY_CHARS: usize = 300;
 
 pub(super) struct McpHttpClient {
@@ -160,7 +162,7 @@ impl McpHttpClient {
         if let Some(version) = &self.protocol_version {
             request = request.header("MCP-Protocol-Version", version);
         }
-        let _ = self.send_request(request);
+        let _ = request.timeout(SHUTDOWN_TIMEOUT).send();
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
