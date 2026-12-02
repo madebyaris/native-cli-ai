@@ -2078,6 +2078,7 @@ fn classify_exit_code(error: &anyhow::Error) -> ExitCode {
         || combined.contains("turn budget exceeded")
         || combined.contains("not included in your current plan")
         || combined.contains("budget_exceeded")
+        || combined.contains("remained truncated")
     {
         EXIT_RUNTIME
     } else {

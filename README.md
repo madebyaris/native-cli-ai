@@ -6,12 +6,12 @@
 
 <p align="center">
   <strong>Rust-native coding agent. Single binary. Terminal-first.</strong><br />
-  <sub>v0.66.0 — regex picker search, Alibaba DashScope, dynamic installer, prompt word shortcuts</sub>
+  <sub>v0.67.0 — built-in Command Code provider, raw completion mode, secret leak scanner</sub>
 </p>
 
 <p align="center">
   <a href="#installation">Install</a> &middot;
-  <a href="#whats-new-in-066">What's New</a> &middot;
+  <a href="#whats-new-in-067">What's New</a> &middot;
   <a href="#quick-start">Quick Start</a> &middot;
   <a href="#core-commands">Commands</a> &middot;
   <a href="#interactive-ux">Interactive UX</a> &middot;
@@ -26,6 +26,13 @@
 It is meant for people who like their AI tooling close to the terminal: fast to start, easy to script, and capable of running real session workflows without dragging in a browser shell.
 
 The product surface is the CLI. No desktop wrapper, no Electron, no browser in the default path.
+
+## What's New in 0.67.0
+
+- **Built-in Command Code provider (`commandcode`)** — set `COMMAND_CODE_API_KEY` (env-only; never written to config, logs, or output). Non-Claude models route to `/provider/v1/chat/completions`, Claude models route automatically to `/provider/v1/messages`, `Qwen/Qwen4-Max` defaults to `max_tokens >= 12000` and `reasoning_effort = "low"`, `403 MODEL_NOT_IN_PLAN` responses are cached for `nca models --provider commandcode`, and requests send an `nca/<version>` `User-Agent`. See [Providers](docs/documentation/providers.md).
+- **Raw completion mode (`nca run --raw`)** — direct model completions with zero agent system prompt, zero workspace injection, and zero tools. Supports `--system <file|text>`, `-p payload.json`, `--max-tokens`, `--reasoning-effort`, `--temperature`, `--top-p`, repeatable `-m <model>` with `--out <dir>`, automatic one-shot doubled-`max_tokens` retry, `400` parameter fallback, `429`/`5xx` `Retry-After` backoff, `--log <file>` JSONL metrics with USD cost, and `--max-cost <usd>`. See [Commands](docs/documentation/commands.md).
+- **Secret leak scanner (`nca check-leaks <path>`)** — scans files or directories for accidentally leaked API keys or environment secrets without printing the raw secret.
+- **Fixed** — raw mode marks responses that remain empty or `finish_reason=length` after retry as `truncated` (logging the status and exiting non-zero), `--max-cost` preflight includes worst-case output cost (`max_tokens * output_price`) plus input cost, and `image_url` entries (`http(s)://` and `data:` URLs) in raw payloads pass through as URLs without reading local files.
 
 ## What's New in 0.66.0
 

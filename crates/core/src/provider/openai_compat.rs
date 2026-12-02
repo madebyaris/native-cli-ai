@@ -553,6 +553,12 @@ fn openai_user_content_value(
                             "image_url": { "url": url }
                         }));
                     }
+                    ContentPart::ImageUrl { url } => {
+                        blocks.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": url }
+                        }));
+                    }
                 }
             }
             Ok(Value::Array(blocks))

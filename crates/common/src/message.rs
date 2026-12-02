@@ -33,6 +33,10 @@ pub enum ContentPart {
         /// Path relative to workspace root (same as [`ImageAttachment::path`]).
         path: String,
     },
+    /// Direct `http(s)://` or `data:` image URL passed through without reading local files.
+    ImageUrl {
+        url: String,
+    },
 }
 
 /// Message body: plain string (legacy + assistant/tool text) or structured parts (user multimodal).
@@ -66,6 +70,9 @@ impl MessageContent {
                         ContentPart::Image { path, .. } => {
                             n += path.len() + 512;
                         }
+                        ContentPart::ImageUrl { url } => {
+                            n += url.len().min(256) + 512;
+                        }
                     }
                 }
                 n
@@ -74,7 +81,11 @@ impl MessageContent {
     }
 
     pub fn has_image_parts(&self) -> bool {
-        matches!(self, MessageContent::Parts(parts) if parts.iter().any(|p| matches!(p, ContentPart::Image { .. })))
+        matches!(
+            self,
+            MessageContent::Parts(parts)
+                if parts.iter().any(|p| matches!(p, ContentPart::Image { .. } | ContentPart::ImageUrl { .. }))
+        )
     }
 
     /// Replace matching image parts with text placeholders after the image has already been
@@ -133,7 +144,7 @@ impl MessageContent {
                             }
                             text.push_str(t);
                         }
-                        ContentPart::Image { .. } => images += 1,
+                        ContentPart::Image { .. } | ContentPart::ImageUrl { .. } => images += 1,
                     }
                 }
                 if images > 0 {
@@ -174,6 +185,17 @@ impl MessageContent {
                                 out.push('\n');
                             }
                             out.push_str(&format!("[image attachment: {path}]"));
+                        }
+                        ContentPart::ImageUrl { url } => {
+                            if !out.is_empty() {
+                                out.push('\n');
+                            }
+                            let label = if url.starts_with("data:") {
+                                "data-url"
+                            } else {
+                                url.as_str()
+                            };
+                            out.push_str(&format!("[image url: {label}]"));
                         }
                     }
                 }
