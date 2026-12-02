@@ -24,7 +24,7 @@ pub async fn validate_api_key(
     base_url: &str,
     compatibility: Option<ProviderCompatibility>,
 ) -> ValidationResult {
-    let client = match reqwest::Client::builder()
+    let client = match super::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
     {
@@ -35,6 +35,14 @@ pub async fn validate_api_key(
     let result = match provider {
         ProviderKind::OpenAi | ProviderKind::OpenRouter => {
             let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+            client
+                .get(&url)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .send()
+                .await
+        }
+        ProviderKind::CommandCode => {
+            let url = super::commandcode::models_endpoint(base_url);
             client
                 .get(&url)
                 .header("Authorization", format!("Bearer {api_key}"))

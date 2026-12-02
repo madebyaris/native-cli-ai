@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use nca_common::config::ProviderKind;
 use nca_common::pricing::ModelPricing;
 
 /// Flat list prices in USD per million tokens, from the vendors' pricing pages (fetched
@@ -38,6 +39,59 @@ const BUILTIN_PRICES: &[(&str, ModelPricing)] = &[
     ("gpt-4.1", price(2.00, 8.00, Some(0.50), None)),
 ];
 
+/// Command Code catalog list prices in USD per million tokens (from
+/// `https://commandcode.ai/docs/resources/pricing-limits`).
+/// Kept separate from `BUILTIN_PRICES` so tiered/unpriced models on other providers
+/// continue to show `n/a` unless explicitly configured.
+const COMMANDCODE_PRICES: &[(&str, ModelPricing)] = &[
+    // Google Gemini
+    ("gemini-4-neon", price(3.00, 15.00, Some(0.15), None)),
+    ("gemini-4-carbon", price(2.00, 10.00, Some(0.10), None)),
+    ("gemini-4-argon", price(2.00, 10.00, Some(0.10), None)),
+    ("gemini-3.8-flash", price(1.50, 7.50, Some(0.15), None)),
+    ("gemini-3.7-flash", price(1.50, 7.50, Some(0.15), None)),
+    ("gemini-3.6-flash", price(1.50, 7.50, Some(0.15), None)),
+    ("gemini-3.5-flash-lite", price(0.30, 2.50, Some(0.03), None)),
+    ("gemini-3.5-flash", price(1.50, 9.00, Some(0.15), None)),
+    ("gemini-3.1-flash-lite", price(0.25, 1.50, Some(0.03), None)),
+    // Qwen
+    ("qwen4-max", price(1.50, 4.50, Some(0.075), Some(1.875))),
+    (
+        "qwen3.8-max-prime",
+        price(4.00, 12.00, Some(0.50), Some(5.00)),
+    ),
+    ("qwen3.8-max", price(2.00, 6.00, Some(0.25), Some(2.50))),
+    ("qwen3.8-flash", price(0.16, 0.47, Some(0.016), None)),
+    // DeepSeek
+    (
+        "deepseek-v4.1-flash-fast",
+        price(0.16, 0.58, Some(0.016), None),
+    ),
+    ("deepseek-v4.1-flash", price(0.15, 0.60, Some(0.003), None)),
+    ("deepseek-v4-flash", price(0.15, 0.60, Some(0.003), None)),
+    ("deepseek-v4-pro", price(0.66, 1.98, Some(0.022), None)),
+    // GLM / Kimi / Grok / OpenAI / Anthropic on Command Code
+    ("glm-5.3-flash", price(0.15, 0.50, Some(0.03), None)),
+    ("glm-5.3", price(1.40, 4.40, Some(0.26), None)),
+    ("kimi-k3.1-pro", price(2.00, 10.00, Some(0.20), None)),
+    ("kimi-k3", price(3.00, 15.00, Some(0.30), None)),
+    ("kimi-k2.5", price(0.60, 3.00, Some(0.10), None)),
+    (
+        "claude-fable-5-2",
+        price(8.00, 40.00, Some(0.20), Some(10.00)),
+    ),
+    (
+        "claude-haiku-5-5",
+        price(0.10, 0.50, Some(0.01), Some(0.125)),
+    ),
+    ("gpt-6-luna", price(0.10, 0.50, Some(0.01), Some(0.125))),
+    ("gpt-6-sol", price(2.00, 10.00, Some(0.20), Some(2.50))),
+    ("gpt-6.1-terra", price(1.00, 5.00, Some(0.05), Some(1.25))),
+    ("grok-4.7", price(2.00, 6.00, Some(0.50), None)),
+    ("grok-4.6", price(2.00, 6.00, Some(0.50), None)),
+    ("grok-4.5", price(2.00, 6.00, Some(0.50), None)),
+];
+
 const fn price(
     input: f64,
     output: f64,
@@ -55,21 +109,49 @@ const fn price(
 /// The price for `model`: a configured override first, then the built-in table.
 /// `None` means the price is unknown, so that usage adds no cost estimate.
 pub fn price_for(model: &str, overrides: &BTreeMap<String, ModelPricing>) -> Option<ModelPricing> {
+    price_for_provider(None, model, overrides)
+}
+
+/// Provider-aware pricing lookup: checks `[pricing]` overrides first, then provider-specific
+/// pricing (e.g. Command Code's published catalog rates, `:free` models), then `BUILTIN_PRICES`.
+pub fn price_for_provider(
+    provider: Option<ProviderKind>,
+    model: &str,
+    overrides: &BTreeMap<String, ModelPricing>,
+) -> Option<ModelPricing> {
     if let Some((_, configured)) = overrides
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(model))
     {
         return Some(*configured);
     }
-    let name = model
+    let trimmed = model.trim();
+    if trimmed.to_ascii_lowercase().ends_with(":free") {
+        return Some(price(0.0, 0.0, Some(0.0), None));
+    }
+    let name = trimmed
         .rsplit('/')
         .next()
-        .unwrap_or(model)
+        .unwrap_or(trimmed)
         .to_ascii_lowercase();
+    if provider == Some(ProviderKind::CommandCode)
+        && let Some((_, p)) = COMMANDCODE_PRICES
+            .iter()
+            .find(|(pattern, _)| matches_model(&name, pattern))
+    {
+        return Some(*p);
+    }
     BUILTIN_PRICES
         .iter()
         .find(|(pattern, _)| matches_model(&name, pattern))
         .map(|(_, price)| *price)
+}
+
+/// Estimate USD for a single call given token usage and a known `ModelPricing`.
+pub fn estimate_call_cost_usd(usage: TokenUsage, price: &ModelPricing) -> f64 {
+    let cached = usage.cached_input.min(usage.input);
+    let cache_write = usage.cache_write_input.min(usage.input - cached);
+    cost_usd(usage.input, cached, cache_write, usage.output, price)
 }
 
 fn matches_model(name: &str, pattern: &str) -> bool {
@@ -324,5 +406,32 @@ mod tests {
         assert_eq!(cache_hit_percent(1000, 999), Some(99));
         assert_eq!(format_cost_usd(0.00234, 1100), "$0.0023");
         assert_eq!(format_cost_usd(0.0, 0), "$0.0000");
+    }
+
+    #[test]
+    fn commandcode_provider_prices_catalog_models_and_free_suffix() {
+        let table = none();
+        let gemini = price_for_provider(
+            Some(ProviderKind::CommandCode),
+            "google/gemini-3.8-flash",
+            &table,
+        )
+        .expect("gemini-3.8-flash priced");
+        assert_eq!(gemini.input_per_mtok, 1.50);
+        assert_eq!(gemini.output_per_mtok, 7.50);
+
+        let qwen = price_for_provider(Some(ProviderKind::CommandCode), "Qwen/Qwen4-Max", &table)
+            .expect("qwen4-max priced");
+        assert_eq!(qwen.input_per_mtok, 1.50);
+        assert_eq!(qwen.output_per_mtok, 4.50);
+
+        let free = price_for_provider(
+            Some(ProviderKind::CommandCode),
+            "vendor/demo-model:free",
+            &table,
+        )
+        .expect("free model priced at zero");
+        assert_eq!(free.input_per_mtok, 0.0);
+        assert_eq!(free.output_per_mtok, 0.0);
     }
 }

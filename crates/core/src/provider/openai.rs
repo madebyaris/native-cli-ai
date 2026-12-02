@@ -6,9 +6,11 @@ use nca_common::tool::ToolDefinition;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 
 use super::openai_compat::{
-    map_provider_error, map_send_error, openai_request_body, spawn_openai_stream,
+    map_provider_error, map_send_error, openai_request_body_with_options,
+    spawn_openai_stream_with_meta,
 };
-use super::{Provider, ProviderError, StreamChunk};
+use super::param_fallback::{drop_param, select_param_to_drop};
+use super::{ChatOptions, Provider, ProviderError, StreamChunk};
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
@@ -76,38 +78,73 @@ impl Provider for OpenAiProvider {
         model: &str,
         workspace_root: &Path,
     ) -> Result<tokio::sync::mpsc::Receiver<StreamChunk>, ProviderError> {
+        self.chat_with_options(
+            messages,
+            tools,
+            model,
+            workspace_root,
+            &ChatOptions::default(),
+        )
+        .await
+    }
+
+    async fn chat_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        model: &str,
+        workspace_root: &Path,
+        options: &ChatOptions,
+    ) -> Result<tokio::sync::mpsc::Receiver<StreamChunk>, ProviderError> {
         let model = if model.is_empty() {
             self.config.model.clone()
         } else {
             model.to_string()
         };
 
-        let mut body = openai_request_body(
+        let effective = ChatOptions {
+            max_tokens: options.max_tokens,
+            temperature: options.temperature.or(Some(self.config.temperature)),
+            top_p: options.top_p,
+            reasoning_effort: options.reasoning_effort.clone(),
+            extra_headers: options.extra_headers.clone(),
+        };
+
+        let mut body = openai_request_body_with_options(
             messages,
             tools,
             &model,
             self.max_tokens,
-            self.config.temperature,
+            &effective,
             workspace_root,
         )?;
-        apply_gpt6_tool_effort(&mut body, &model, !tools.is_empty());
-
-        let response = self
-            .client
-            .post(self.endpoint())
-            .json(&body)
-            .send()
-            .await
-            .map_err(map_send_error)?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let headers = response.headers().clone();
-            let body_text = response.text().await.unwrap_or_default();
-            return Err(map_provider_error(status, &headers, body_text));
+        if effective.reasoning_effort.is_none() {
+            apply_gpt6_tool_effort(&mut body, &model, !tools.is_empty());
         }
 
-        Ok(spawn_openai_stream(response, "openai"))
+        let mut dropped = Vec::new();
+        loop {
+            let mut req = self.client.post(self.endpoint()).json(&body);
+            for (k, v) in &effective.extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let response = req.send().await.map_err(map_send_error)?;
+
+            let status = response.status();
+            if status.is_success() {
+                return Ok(spawn_openai_stream_with_meta(response, "openai", dropped));
+            }
+            let headers = response.headers().clone();
+            let body_text = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && let Some(param) = select_param_to_drop(&body_text, &body)
+                && drop_param(&mut body, param)
+            {
+                dropped.push(param.to_string());
+                continue;
+            }
+            return Err(map_provider_error(status, &headers, body_text));
+        }
     }
 }
 

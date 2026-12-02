@@ -6,13 +6,15 @@ use nca_common::tool::ToolDefinition;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 
 use super::anthropic_compat::{
-    anthropic_request_body, map_provider_error as map_anthropic_error, spawn_anthropic_stream,
+    anthropic_request_body_with_options, map_provider_error as map_anthropic_error,
+    spawn_anthropic_stream_with_meta,
 };
 use super::openai_compat::{
-    map_provider_error as map_openai_error, map_send_error, openai_request_body,
-    spawn_openai_stream,
+    map_provider_error as map_openai_error, map_send_error, openai_request_body_with_options,
+    spawn_openai_stream_with_meta,
 };
-use super::{Provider, ProviderError, StreamChunk};
+use super::param_fallback::{drop_param, select_param_to_drop};
+use super::{ChatOptions, Provider, ProviderError, StreamChunk};
 
 pub struct CustomProvider {
     client: reqwest::Client,
@@ -104,66 +106,108 @@ impl Provider for CustomProvider {
         model: &str,
         workspace_root: &Path,
     ) -> Result<tokio::sync::mpsc::Receiver<StreamChunk>, ProviderError> {
+        self.chat_with_options(
+            messages,
+            tools,
+            model,
+            workspace_root,
+            &ChatOptions::default(),
+        )
+        .await
+    }
+
+    async fn chat_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        model: &str,
+        workspace_root: &Path,
+        options: &ChatOptions,
+    ) -> Result<tokio::sync::mpsc::Receiver<StreamChunk>, ProviderError> {
         let model = if model.is_empty() {
             self.config.model.clone()
         } else {
             model.to_string()
         };
 
+        let effective = ChatOptions {
+            max_tokens: options.max_tokens,
+            temperature: options.temperature.or(Some(self.config.temperature)),
+            top_p: options.top_p,
+            reasoning_effort: options.reasoning_effort.clone(),
+            extra_headers: options.extra_headers.clone(),
+        };
+
         match self.config.compatibility {
             ProviderCompatibility::OpenAi => {
-                let body = openai_request_body(
+                let mut body = openai_request_body_with_options(
                     messages,
                     tools,
                     &model,
                     self.max_tokens,
-                    self.config.temperature,
+                    &effective,
                     workspace_root,
                 )?;
 
-                let response = self
-                    .client
-                    .post(self.endpoint())
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(map_send_error)?;
+                let mut dropped = Vec::new();
+                loop {
+                    let mut req = self.client.post(self.endpoint()).json(&body);
+                    for (k, v) in &effective.extra_headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    let response = req.send().await.map_err(map_send_error)?;
 
-                let status = response.status();
-                if !status.is_success() {
+                    let status = response.status();
+                    if status.is_success() {
+                        return Ok(spawn_openai_stream_with_meta(response, "custom", dropped));
+                    }
                     let headers = response.headers().clone();
                     let body_text = response.text().await.unwrap_or_default();
+                    if status == reqwest::StatusCode::BAD_REQUEST
+                        && let Some(param) = select_param_to_drop(&body_text, &body)
+                        && drop_param(&mut body, param)
+                    {
+                        dropped.push(param.to_string());
+                        continue;
+                    }
                     return Err(map_openai_error(status, &headers, body_text));
                 }
-
-                Ok(spawn_openai_stream(response, "custom"))
             }
             ProviderCompatibility::Anthropic => {
-                let body = anthropic_request_body(
+                let mut body = anthropic_request_body_with_options(
                     messages,
                     tools,
                     &model,
                     self.max_tokens,
-                    self.config.temperature,
+                    &effective,
                     workspace_root,
                 )?;
 
-                let response = self
-                    .client
-                    .post(self.endpoint())
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(map_send_error)?;
+                let mut dropped = Vec::new();
+                loop {
+                    let mut req = self.client.post(self.endpoint()).json(&body);
+                    for (k, v) in &effective.extra_headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    let response = req.send().await.map_err(map_send_error)?;
 
-                let status = response.status();
-                if !status.is_success() {
+                    let status = response.status();
+                    if status.is_success() {
+                        return Ok(spawn_anthropic_stream_with_meta(
+                            response, "custom", dropped,
+                        ));
+                    }
                     let headers = response.headers().clone();
                     let body_text = response.text().await.unwrap_or_default();
+                    if status == reqwest::StatusCode::BAD_REQUEST
+                        && let Some(param) = select_param_to_drop(&body_text, &body)
+                        && drop_param(&mut body, param)
+                    {
+                        dropped.push(param.to_string());
+                        continue;
+                    }
                     return Err(map_anthropic_error(status, &headers, body_text));
                 }
-
-                Ok(spawn_anthropic_stream(response, "custom"))
             }
         }
     }

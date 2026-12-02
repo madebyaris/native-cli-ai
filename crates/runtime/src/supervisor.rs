@@ -267,6 +267,7 @@ impl Supervisor {
         agent.set_smart_compaction_mode(config.memory.context.smart_compaction_mode);
         agent.set_reserved_output_tokens(config.model.max_tokens as usize);
         agent.set_price_overrides(config.pricing.clone());
+        agent.set_provider_kind(config.provider.default);
 
         let context_manager =
             Self::make_context_manager(&config, &config.model.default_model).await;
