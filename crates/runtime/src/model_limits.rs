@@ -235,8 +235,8 @@ pub const MODEL_CONTEXT_LIMITS: &[ModelContextLimits] = &[
     // Default for unknown models
     ModelContextLimits {
         pattern: "*",
-        context_window: 32_000,
-        max_output_tokens: 4096,
+        context_window: 200_000,
+        max_output_tokens: 32_768,
     },
 ];
 
@@ -251,7 +251,7 @@ pub fn detect_context_window(model: &str) -> usize {
     }
 
     // Fallback
-    32_000
+    200_000
 }
 
 /// Detect the max output tokens for a given model name.
@@ -265,7 +265,7 @@ pub fn detect_max_output_tokens(model: &str) -> usize {
     }
 
     // Fallback
-    4096
+    32_768
 }
 
 /// Get both context window and max output tokens for a model.
@@ -330,7 +330,8 @@ mod tests {
 
     #[test]
     fn test_fallback() {
-        assert_eq!(detect_context_window("unknown-model-xyz"), 32_000);
+        assert_eq!(detect_context_window("unknown-model-xyz"), 200_000);
+        assert_eq!(detect_max_output_tokens("unknown-model-xyz"), 32_768);
     }
 
     #[test]

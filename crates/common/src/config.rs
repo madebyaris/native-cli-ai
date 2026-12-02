@@ -1608,7 +1608,7 @@ impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             default_model: "MiniMax-M3.1-Flash".into(),
-            max_tokens: 8192,
+            max_tokens: 32768,
             enable_thinking: false,
             thinking_budget: 5120,
             aliases: default_model_aliases(),
