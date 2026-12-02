@@ -2,6 +2,7 @@ use nca_common::config::{NcaConfig, ProviderKind};
 
 use super::alibaba::AlibabaProvider;
 use super::anthropic::AnthropicProvider;
+use super::commandcode::CommandCodeProvider;
 use super::custom::CustomProvider;
 use super::minimax::MiniMaxProvider;
 use super::openai::OpenAiProvider;
@@ -16,6 +17,7 @@ pub fn build_provider(config: &NcaConfig) -> Result<Box<dyn Provider>, ProviderE
         ProviderKind::Anthropic => Ok(Box::new(AnthropicProvider::from_config(config)?)),
         ProviderKind::OpenAi => Ok(Box::new(OpenAiProvider::from_config(config)?)),
         ProviderKind::Alibaba => Ok(Box::new(AlibabaProvider::from_config(config)?)),
+        ProviderKind::CommandCode => Ok(Box::new(CommandCodeProvider::from_config(config)?)),
         ProviderKind::Custom => Ok(Box::new(CustomProvider::from_config(config)?)),
     }
 }
@@ -48,6 +50,17 @@ mod tests {
                 }
                 ProviderKind::Alibaba => {
                     config.provider.alibaba.api_key = Some("alibaba-key".into());
+                }
+                ProviderKind::CommandCode => {
+                    // Command Code is strictly env-only; verify direct construction without mutating process env.
+                    let provider = CommandCodeProvider::with_api_key(
+                        config.provider.commandcode.clone(),
+                        "cmd-test-key".into(),
+                        config.model.max_tokens,
+                        None,
+                    );
+                    assert!(provider.is_ok());
+                    continue;
                 }
             }
 

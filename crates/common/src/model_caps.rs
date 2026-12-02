@@ -45,6 +45,24 @@ pub fn model_accepts_native_images(kind: ProviderKind, model: &str) -> bool {
                 || m.contains("vision")
         }
         ProviderKind::Alibaba => m.contains("vl") || m.contains("vision"),
+        ProviderKind::CommandCode => {
+            m.contains("claude-3")
+                || m.contains("claude-4")
+                || m.contains("claude-5")
+                || m.contains("claude-opus")
+                || m.contains("claude-sonnet")
+                || m.contains("claude-haiku")
+                || m.contains("claude-fable")
+                || m.contains("gpt-4o")
+                || m.contains("gpt-4-turbo")
+                || m.contains("gpt-5")
+                || m.contains("gpt-6")
+                || m.contains("gemini")
+                || m.contains("qwen4")
+                || m.contains("qwen3.8")
+                || m.contains("vl")
+                || m.contains("vision")
+        }
     }
 }
 

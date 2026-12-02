@@ -7,7 +7,7 @@ use nca_common::tool::{ToolCall, ToolDefinition};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use super::{ProviderError, StreamChunk};
+use super::{ChatOptions, ProviderError, StreamChunk};
 
 pub fn openai_request_body(
     messages: &[Message],
@@ -17,50 +17,199 @@ pub fn openai_request_body(
     temperature: f32,
     workspace_root: &Path,
 ) -> Result<Value, ProviderError> {
-    let tools = if tools.is_empty() {
-        None
-    } else {
-        Some(
-            tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.parameters,
-                        }
-                    })
-                })
-                .collect::<Vec<_>>(),
-        )
+    let options = ChatOptions {
+        max_tokens: Some(max_tokens),
+        temperature: Some(temperature),
+        ..Default::default()
     };
+    openai_request_body_with_options(messages, tools, model, max_tokens, &options, workspace_root)
+}
 
-    Ok(json!({
-        "model": model,
-        "messages": to_openai_messages(messages, workspace_root)?,
-        "tools": tools,
-        "stream": true,
-        "stream_options": {
-            "include_usage": true
-        },
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-    }))
+pub fn openai_request_body_with_options(
+    messages: &[Message],
+    tools: &[ToolDefinition],
+    model: &str,
+    default_max_tokens: u32,
+    options: &ChatOptions,
+    workspace_root: &Path,
+) -> Result<Value, ProviderError> {
+    let mut map = serde_json::Map::new();
+    map.insert("model".into(), json!(model));
+    map.insert(
+        "messages".into(),
+        Value::Array(to_openai_messages(messages, workspace_root)?),
+    );
+    if !tools.is_empty() {
+        let tool_list: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                })
+            })
+            .collect();
+        map.insert("tools".into(), Value::Array(tool_list));
+    }
+    map.insert("stream".into(), json!(true));
+    map.insert("stream_options".into(), json!({ "include_usage": true }));
+    map.insert(
+        "max_tokens".into(),
+        json!(options.max_tokens.unwrap_or(default_max_tokens)),
+    );
+    if let Some(temp) = options.temperature {
+        map.insert("temperature".into(), json!(temp));
+    }
+    if let Some(top_p) = options.top_p {
+        map.insert("top_p".into(), json!(top_p));
+    }
+    if let Some(ref effort) = options.reasoning_effort
+        && !effort.trim().is_empty()
+    {
+        map.insert("reasoning_effort".into(), json!(effort.trim()));
+    }
+    Ok(Value::Object(map))
 }
 
 pub fn spawn_openai_stream(
     response: reqwest::Response,
     provider_name: &'static str,
 ) -> tokio::sync::mpsc::Receiver<StreamChunk> {
-    let mut byte_stream = response.bytes_stream();
+    spawn_openai_stream_with_meta(response, provider_name, Vec::new())
+}
+
+pub fn spawn_openai_stream_with_meta(
+    response: reqwest::Response,
+    provider_name: &'static str,
+    dropped_params: Vec<String>,
+) -> tokio::sync::mpsc::Receiver<StreamChunk> {
+    let is_json = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
     let (tx, rx) = tokio::sync::mpsc::channel(64);
+
+    if is_json {
+        tokio::spawn(async move {
+            let text = match response.text().await {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = tx
+                        .send(StreamChunk::Failed(format!(
+                            "{provider_name} response read error: {}",
+                            error_chain(&err)
+                        )))
+                        .await;
+                    let _ = tx.send(StreamChunk::Done).await;
+                    return;
+                }
+            };
+            let Ok(event) = serde_json::from_str::<Value>(&text) else {
+                let _ = tx
+                    .send(StreamChunk::Failed(format!(
+                        "{provider_name} returned invalid JSON response"
+                    )))
+                    .await;
+                let _ = tx.send(StreamChunk::Done).await;
+                return;
+            };
+            if let Some(error) = event.get("error").filter(|e| !e.is_null()) {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| error.to_string(), str::to_string);
+                let _ = tx
+                    .send(StreamChunk::Failed(format!(
+                        "{provider_name} error: {message}"
+                    )))
+                    .await;
+                let _ = tx.send(StreamChunk::Done).await;
+                return;
+            }
+            let mut finish_reason: Option<String> = None;
+            if let Some(choices) = event["choices"].as_array() {
+                for choice in choices {
+                    let msg = &choice["message"];
+                    if let Some(r) = reasoning_text(msg) {
+                        let _ = tx.send(StreamChunk::ReasoningDelta(r.to_string())).await;
+                    }
+                    if let Some(content) = msg["content"].as_str()
+                        && !content.is_empty()
+                    {
+                        let _ = tx.send(StreamChunk::TextDelta(content.to_string())).await;
+                    }
+                    if let Some(calls) = msg["tool_calls"].as_array() {
+                        for (idx, call) in calls.iter().enumerate() {
+                            let id = call["id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .unwrap_or_else(|| format!("tool-call-{idx}"));
+                            let name = call["function"]["name"].as_str().unwrap_or("").to_string();
+                            let args = call["function"]["arguments"]
+                                .as_str()
+                                .unwrap_or("{}")
+                                .to_string();
+                            if !name.is_empty() {
+                                let _ = tx.send(tool_call_chunk(id, name, args)).await;
+                            }
+                        }
+                    }
+                    if let Some(reason) = choice["finish_reason"].as_str().filter(|r| !r.is_empty())
+                    {
+                        finish_reason.get_or_insert_with(|| reason.to_string());
+                    }
+                }
+            }
+            let mut reasoning_tokens = 0u64;
+            let mut api_cost_usd = event.get("cost").and_then(Value::as_f64);
+            if let Some(usage) = event.get("usage") {
+                let input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
+                let output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
+                reasoning_tokens = usage_reasoning_tokens(usage);
+                api_cost_usd = api_cost_usd.or_else(|| usage_api_cost(usage));
+                if input_tokens > 0 || output_tokens > 0 {
+                    let _ = tx
+                        .send(StreamChunk::Usage {
+                            input_tokens,
+                            cached_input_tokens: cached_prompt_tokens(usage),
+                            cache_write_input_tokens: 0,
+                            output_tokens,
+                        })
+                        .await;
+                }
+            }
+            if reasoning_tokens > 0 || api_cost_usd.is_some() || !dropped_params.is_empty() {
+                let _ = tx
+                    .send(StreamChunk::UsageMeta {
+                        reasoning_tokens,
+                        api_cost_usd,
+                        dropped_params,
+                    })
+                    .await;
+            }
+            if let Some(reason) = finish_reason {
+                let _ = tx.send(StreamChunk::Finish { reason }).await;
+            }
+            let _ = tx.send(StreamChunk::Done).await;
+        });
+        return rx;
+    }
+
+    let mut byte_stream = response.bytes_stream();
 
     tokio::spawn(async move {
         let mut buffer: Vec<u8> = Vec::new();
         let mut tool_calls: BTreeMap<u64, ToolCallAccumulator> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
+        let mut reasoning_tokens: u64 = 0;
+        let mut api_cost_usd: Option<f64> = None;
 
         while let Some(item) = byte_stream.next().await {
             let chunk = match item {
@@ -97,6 +246,16 @@ pub fn spawn_openai_stream(
 
                 let data = line["data:".len()..].trim();
                 if data == "[DONE]" {
+                    if reasoning_tokens > 0 || api_cost_usd.is_some() || !dropped_params.is_empty()
+                    {
+                        let _ = tx
+                            .send(StreamChunk::UsageMeta {
+                                reasoning_tokens,
+                                api_cost_usd,
+                                dropped_params,
+                            })
+                            .await;
+                    }
                     finish_openai_stream(&tx, &mut tool_calls, finish_reason).await;
                     return;
                 }
@@ -120,9 +279,20 @@ pub fn spawn_openai_stream(
                     return;
                 }
 
+                if let Some(cost) = event.get("cost").and_then(Value::as_f64) {
+                    api_cost_usd = Some(cost);
+                }
+
                 if let Some(usage) = event.get("usage") {
                     let input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
                     let output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
+                    let r_tok = usage_reasoning_tokens(usage);
+                    if r_tok > 0 {
+                        reasoning_tokens = r_tok;
+                    }
+                    if let Some(cost) = usage_api_cost(usage) {
+                        api_cost_usd = Some(cost);
+                    }
                     if input_tokens > 0 || output_tokens > 0 {
                         let _ = tx
                             .send(StreamChunk::Usage {
@@ -182,10 +352,33 @@ pub fn spawn_openai_stream(
             }
         }
 
+        if reasoning_tokens > 0 || api_cost_usd.is_some() || !dropped_params.is_empty() {
+            let _ = tx
+                .send(StreamChunk::UsageMeta {
+                    reasoning_tokens,
+                    api_cost_usd,
+                    dropped_params,
+                })
+                .await;
+        }
         finish_openai_stream(&tx, &mut tool_calls, finish_reason).await;
     });
 
     rx
+}
+
+fn usage_reasoning_tokens(usage: &Value) -> u64 {
+    usage["completion_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .or_else(|| usage["reasoning_tokens"].as_u64())
+        .unwrap_or(0)
+}
+
+fn usage_api_cost(usage: &Value) -> Option<f64> {
+    usage
+        .get("cost")
+        .or_else(|| usage.get("total_cost"))
+        .and_then(Value::as_f64)
 }
 
 /// Prompt tokens served from cache. OpenAI-style servers report `prompt_tokens_details.cached_tokens`;

@@ -170,6 +170,13 @@ async fn query_provider_limits(config: &NcaConfig, model: &str) -> Option<usize>
             let normalized_base = base.strip_suffix("/v1").unwrap_or(base);
             fetch_openai_context(&client, normalized_base, &key, model).await
         }
+        ProviderKind::CommandCode => {
+            let key = config.provider.commandcode.resolve_api_key();
+            let url = nca_core::provider::commandcode::models_endpoint(
+                &config.provider.commandcode.base_url,
+            );
+            fetch_openrouter_context(&client, &url, model, key.as_deref()).await
+        }
         ProviderKind::Custom => {
             let Some(key) = config.provider.custom.resolve_api_key() else {
                 tracing::debug!("context API: custom selected but no API key");
@@ -197,6 +204,7 @@ fn limits_cache_key(config: &NcaConfig, model: &str) -> String {
         ProviderKind::Anthropic => config.provider.anthropic.base_url.clone(),
         ProviderKind::OpenAi => config.provider.openai.base_url.clone(),
         ProviderKind::Alibaba => config.provider.alibaba.base_url.clone(),
+        ProviderKind::CommandCode => config.provider.commandcode.base_url.clone(),
         ProviderKind::Custom => format!(
             "{}|{:?}",
             config.provider.custom.base_url, config.provider.custom.compatibility
@@ -616,7 +624,99 @@ async fn fetch_provider_model_ids_live(config: &NcaConfig) -> Vec<String> {
             "MiniMax-M2.7".into(),
         ],
         ProviderKind::Alibaba => fetch_alibaba_model_ids(&client, config).await,
+        ProviderKind::CommandCode => fetch_commandcode_model_ids(&client, config).await,
     }
+}
+
+/// A discovered model entry enriched with optional context length, endpoint, and plan-blocked status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub plan_blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+}
+
+/// Fetch live models for `provider`, annotated with any cached `403 MODEL_NOT_IN_PLAN` blocks.
+pub async fn fetch_provider_models_detailed(
+    config: &NcaConfig,
+    provider: ProviderKind,
+    plan_cache: Option<&nca_core::provider::plan_cache::PlanBlockedCache>,
+) -> Vec<DiscoveredModel> {
+    let mut cfg = config.clone();
+    cfg.provider.default = provider;
+    let base_url = cfg.provider.base_url_for(provider).to_string();
+    let mut ids = fetch_provider_model_ids(&cfg).await;
+    if ids.is_empty() {
+        ids = cached_provider_model_ids(&cfg);
+    }
+    if ids.is_empty() && provider == ProviderKind::CommandCode {
+        ids = vec![
+            "Qwen/Qwen4-Max".into(),
+            "google/gemini-3.8-flash".into(),
+            "google/gemini-4-carbon".into(),
+            "google/gemini-4-neon".into(),
+        ];
+    }
+
+    ids.into_iter()
+        .map(|id| {
+            let blocked =
+                plan_cache.and_then(|cache| cache.get_blocked(provider.cli_name(), &base_url, &id));
+            let endpoint = if provider == ProviderKind::CommandCode {
+                Some(
+                    if nca_core::provider::commandcode::is_anthropic_endpoint_model(&id) {
+                        "/messages".into()
+                    } else {
+                        "/chat/completions".into()
+                    },
+                )
+            } else {
+                None
+            };
+            let context_window = Some(crate::model_limits::detect_context_window(&id));
+            DiscoveredModel {
+                id,
+                context_window,
+                endpoint,
+                plan_blocked: blocked.is_some(),
+                blocked_reason: blocked.map(|b| b.reason),
+            }
+        })
+        .collect()
+}
+
+async fn fetch_commandcode_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+    let url =
+        nca_core::provider::commandcode::models_endpoint(&config.provider.commandcode.base_url);
+    let mut req = client.get(&url);
+    if let Some(key) = config.provider.commandcode.resolve_api_key()
+        && !key.is_empty()
+    {
+        req = req.bearer_auth(key);
+    }
+    let resp = match req.send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Vec::new(),
+    };
+    let catalog: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let mut ids: Vec<String> = catalog
+        .get("data")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 async fn fetch_custom_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {

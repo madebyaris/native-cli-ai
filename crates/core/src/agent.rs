@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::approval::{ApprovalPolicy, ApprovalVerdict};
 use crate::context_view::{is_context_summary, plan_context_view_fitted};
-use crate::cost::{CostTracker, TokenUsage, price_for};
+use crate::cost::{CostTracker, TokenUsage, price_for_provider};
 use crate::hooks::{HookEventKind, HookRunner};
 use crate::provider::{Provider, ProviderError, StreamChunk};
 use crate::tools::ToolRegistry;
@@ -181,6 +181,8 @@ pub struct AgentLoop {
     retry_base_delay: Duration,
     /// Configured `[pricing]` entries, checked before the built-in price table.
     price_overrides: BTreeMap<String, ModelPricing>,
+    /// Active provider kind for provider-specific pricing (e.g. Command Code).
+    provider_kind: Option<nca_common::config::ProviderKind>,
 }
 
 impl AgentLoop {
@@ -214,7 +216,12 @@ impl AgentLoop {
             reserved_output_tokens: 0,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
             price_overrides: BTreeMap::new(),
+            provider_kind: None,
         }
+    }
+
+    pub fn set_provider_kind(&mut self, kind: nca_common::config::ProviderKind) {
+        self.provider_kind = Some(kind);
     }
 
     pub fn set_smart_compaction_mode(&mut self, mode: SmartCompactionMode) {
@@ -590,7 +597,7 @@ impl AgentLoop {
                 .sum::<usize>()
                 / 4) as u64;
             let estimated_output = (final_text.len() / 4) as u64;
-            let price = price_for(&self.model, &self.price_overrides);
+            let price = price_for_provider(self.provider_kind, &self.model, &self.price_overrides);
             self.cost_tracker.add(
                 TokenUsage {
                     input: estimated_input,
@@ -815,7 +822,8 @@ impl AgentLoop {
                     output_tokens,
                 } => {
                     // Priced at the model active for this call, so a mid-session switch is exact.
-                    let price = price_for(&self.model, &self.price_overrides);
+                    let price =
+                        price_for_provider(self.provider_kind, &self.model, &self.price_overrides);
                     self.cost_tracker.add(
                         TokenUsage {
                             input: input_tokens,
@@ -833,6 +841,7 @@ impl AgentLoop {
                     })
                     .await;
                 }
+                StreamChunk::UsageMeta { .. } => {}
                 StreamChunk::Finish { reason } => out.finish_reason = Some(reason),
                 StreamChunk::Failed(message) => out.failure = Some(message),
                 StreamChunk::Done => break,

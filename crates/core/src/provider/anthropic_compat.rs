@@ -7,7 +7,7 @@ use nca_common::tool::ToolDefinition;
 use serde_json::{Value, json};
 
 use super::openai_compat::{error_chain, tool_call_chunk};
-use super::{ProviderError, StreamChunk};
+use super::{ChatOptions, ProviderError, StreamChunk};
 
 pub fn anthropic_request_body(
     messages: &[Message],
@@ -17,41 +17,190 @@ pub fn anthropic_request_body(
     temperature: f32,
     workspace_root: &Path,
 ) -> Result<Value, ProviderError> {
-    let (system, anthropic_messages) = to_anthropic_messages(messages, workspace_root)?;
-    let tools = if tools.is_empty() {
-        None
-    } else {
-        Some(
-            tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.parameters,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        )
+    let options = ChatOptions {
+        max_tokens: Some(max_tokens),
+        temperature: Some(temperature),
+        ..Default::default()
     };
+    anthropic_request_body_with_options(
+        messages,
+        tools,
+        model,
+        max_tokens,
+        &options,
+        workspace_root,
+    )
+}
 
-    Ok(json!({
-        "model": model,
-        "max_tokens": max_tokens,
-        "system": system,
-        "messages": anthropic_messages,
-        "tools": tools,
-        "stream": true,
-        "temperature": temperature,
-    }))
+pub fn anthropic_request_body_with_options(
+    messages: &[Message],
+    tools: &[ToolDefinition],
+    model: &str,
+    default_max_tokens: u32,
+    options: &ChatOptions,
+    workspace_root: &Path,
+) -> Result<Value, ProviderError> {
+    let (system, anthropic_messages) = to_anthropic_messages(messages, workspace_root)?;
+    let mut map = serde_json::Map::new();
+    map.insert("model".into(), json!(model));
+    map.insert(
+        "max_tokens".into(),
+        json!(options.max_tokens.unwrap_or(default_max_tokens)),
+    );
+    if let Some(system_text) = system {
+        map.insert("system".into(), json!(system_text));
+    }
+    map.insert("messages".into(), Value::Array(anthropic_messages));
+    if !tools.is_empty() {
+        let tool_list: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parameters,
+                })
+            })
+            .collect();
+        map.insert("tools".into(), Value::Array(tool_list));
+    }
+    map.insert("stream".into(), json!(true));
+    if let Some(temp) = options.temperature {
+        map.insert("temperature".into(), json!(temp));
+    }
+    if let Some(top_p) = options.top_p {
+        map.insert("top_p".into(), json!(top_p));
+    }
+    Ok(Value::Object(map))
 }
 
 pub fn spawn_anthropic_stream(
     response: reqwest::Response,
     provider_name: &'static str,
 ) -> tokio::sync::mpsc::Receiver<StreamChunk> {
-    let mut byte_stream = response.bytes_stream();
+    spawn_anthropic_stream_with_meta(response, provider_name, Vec::new())
+}
+
+pub fn spawn_anthropic_stream_with_meta(
+    response: reqwest::Response,
+    provider_name: &'static str,
+    dropped_params: Vec<String>,
+) -> tokio::sync::mpsc::Receiver<StreamChunk> {
+    let is_json = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
     let (tx, rx) = tokio::sync::mpsc::channel(64);
+
+    if is_json {
+        tokio::spawn(async move {
+            let text = match response.text().await {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = tx
+                        .send(StreamChunk::Failed(format!(
+                            "{provider_name} response read error: {}",
+                            error_chain(&err)
+                        )))
+                        .await;
+                    let _ = tx.send(StreamChunk::Done).await;
+                    return;
+                }
+            };
+            let Ok(body) = serde_json::from_str::<Value>(&text) else {
+                let _ = tx
+                    .send(StreamChunk::Failed(format!(
+                        "{provider_name} returned invalid JSON response"
+                    )))
+                    .await;
+                let _ = tx.send(StreamChunk::Done).await;
+                return;
+            };
+            if body.get("type").and_then(Value::as_str) == Some("error")
+                || body.get("error").is_some_and(|e| !e.is_null())
+            {
+                let message = body["error"]["message"]
+                    .as_str()
+                    .map_or_else(|| body["error"].to_string(), str::to_string);
+                let _ = tx
+                    .send(StreamChunk::Failed(format!(
+                        "{provider_name} error: {message}"
+                    )))
+                    .await;
+                let _ = tx.send(StreamChunk::Done).await;
+                return;
+            }
+            if let Some(blocks) = body["content"].as_array() {
+                for block in blocks {
+                    match block["type"].as_str().unwrap_or("") {
+                        "text" => {
+                            if let Some(t) = block["text"].as_str()
+                                && !t.is_empty()
+                            {
+                                let _ = tx.send(StreamChunk::TextDelta(t.to_string())).await;
+                            }
+                        }
+                        "thinking" => {
+                            if let Some(t) = block["thinking"].as_str()
+                                && !t.is_empty()
+                            {
+                                let _ = tx.send(StreamChunk::ReasoningDelta(t.to_string())).await;
+                            }
+                        }
+                        "tool_use" => {
+                            let id = block["id"].as_str().unwrap_or("").to_string();
+                            let name = block["name"].as_str().unwrap_or("").to_string();
+                            let raw_args = serde_json::to_string(&block["input"])
+                                .unwrap_or_else(|_| "{}".into());
+                            if !name.is_empty() {
+                                let _ = tx.send(tool_call_chunk(id, name, raw_args)).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(usage) = body.get("usage") {
+                let uncached = usage["input_tokens"].as_u64().unwrap_or(0);
+                let cached = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                let cache_write = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                let input_tokens = uncached + cached + cache_write;
+                let output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
+                if input_tokens > 0 || output_tokens > 0 {
+                    let _ = tx
+                        .send(StreamChunk::Usage {
+                            input_tokens,
+                            cached_input_tokens: cached,
+                            cache_write_input_tokens: cache_write,
+                            output_tokens,
+                        })
+                        .await;
+                }
+            }
+            if !dropped_params.is_empty() {
+                let _ = tx
+                    .send(StreamChunk::UsageMeta {
+                        reasoning_tokens: 0,
+                        api_cost_usd: None,
+                        dropped_params,
+                    })
+                    .await;
+            }
+            if let Some(reason) = body["stop_reason"].as_str().filter(|r| !r.is_empty()) {
+                let _ = tx
+                    .send(StreamChunk::Finish {
+                        reason: normalize_stop_reason(reason),
+                    })
+                    .await;
+            }
+            let _ = tx.send(StreamChunk::Done).await;
+        });
+        return rx;
+    }
+
+    let mut byte_stream = response.bytes_stream();
 
     tokio::spawn(async move {
         let mut buffer: Vec<u8> = Vec::new();
@@ -223,6 +372,15 @@ pub fn spawn_anthropic_stream(
         }
 
         flush_anthropic_tool_call(&tx, &mut tool_id, &mut tool_name, &mut tool_input).await;
+        if !dropped_params.is_empty() {
+            let _ = tx
+                .send(StreamChunk::UsageMeta {
+                    reasoning_tokens: 0,
+                    api_cost_usd: None,
+                    dropped_params,
+                })
+                .await;
+        }
         if let Some(reason) = finish_reason {
             let _ = tx.send(StreamChunk::Finish { reason }).await;
         }

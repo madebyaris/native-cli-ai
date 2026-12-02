@@ -54,6 +54,12 @@ pub const CONNECT_CATALOG: &[CatalogEntry] = &[
     },
     CatalogEntry {
         section: ConnectSection::Other,
+        kind: ProviderKind::CommandCode,
+        title: "CommandCode",
+        subtitle: "commandcode.ai (COMMAND_CODE_API_KEY env)",
+    },
+    CatalogEntry {
+        section: ConnectSection::Other,
         kind: ProviderKind::Custom,
         title: "Custom",
         subtitle: "Bring your own endpoint (/provider → Add custom)",

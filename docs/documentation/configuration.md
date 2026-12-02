@@ -17,7 +17,18 @@ Settings merge in order: **defaults → global → workspace → environment var
 
 ```toml
 [provider]
-default = "minimax"   # "minimax" | "openrouter" | "anthropic" | "openai"
+default = "minimax"   # "minimax" | "openrouter" | "anthropic" | "openai" | "alibaba" | "commandcode" | "custom"
+# Shorthand aliases are also supported:
+# name = "commandcode"
+# model = "google/gemini-3.8-flash"
+
+[provider.commandcode]
+api_key_env = "COMMAND_CODE_API_KEY"          # Env-only; never written to config
+base_url = "https://api.commandcode.ai/provider/v1"
+model = "google/gemini-3.8-flash"
+# temperature = 0.7
+# top_p = 0.9
+# reasoning_effort = "low"
 
 [provider.minimax]
 api_key_env = "MINIMAX_API_KEY"     # Environment variable to read

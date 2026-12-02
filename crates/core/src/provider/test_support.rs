@@ -6,6 +6,112 @@ use tiny_http::{Header, Request, Response, Server, StatusCode};
 
 use super::StreamChunk;
 
+pub struct MockHttpResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl MockHttpResponse {
+    pub fn sse(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "text/event-stream".into(),
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    pub fn json(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "application/json".into(),
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl CapturedRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn json_body(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).expect("captured body should be valid json")
+    }
+}
+
+/// Serve a fixed sequence of HTTP responses and return `(base_url, captured_requests)`.
+pub fn spawn_sequence_server(
+    responses: Vec<MockHttpResponse>,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+) {
+    let server = Server::http("127.0.0.1:0").expect("start mock sequence server");
+    let base_url = match server.server_addr() {
+        tiny_http::ListenAddr::IP(addr) => format!("http://{addr}"),
+        other => panic!("unsupported listen addr: {other:?}"),
+    };
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_bg = std::sync::Arc::clone(&captured);
+
+    thread::spawn(move || {
+        for mock in responses {
+            let Ok(mut request) = server.recv() else {
+                break;
+            };
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let headers: Vec<(String, String)> = request
+                .headers()
+                .iter()
+                .map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string()))
+                .collect();
+            let record = CapturedRequest {
+                method: request.method().as_str().to_string(),
+                url: request.url().to_string(),
+                headers,
+                body,
+            };
+            captured_bg.lock().expect("lock captured").push(record);
+
+            let mut resp = Response::from_string(mock.body)
+                .with_status_code(StatusCode(mock.status))
+                .with_header(
+                    Header::from_bytes("Content-Type", mock.content_type.as_bytes())
+                        .expect("content-type header"),
+                );
+            for (k, v) in mock.headers {
+                resp = resp.with_header(
+                    Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("mock header"),
+                );
+            }
+            let _ = request.respond(resp);
+        }
+    });
+
+    (base_url, captured)
+}
+
 pub fn spawn_sse_server<F>(body: String, status: u16, assert_request: F) -> String
 where
     F: FnOnce(&Request) + Send + 'static,
@@ -112,6 +218,7 @@ pub fn chunk_kinds(chunks: &[StreamChunk]) -> Vec<&'static str> {
             StreamChunk::ToolUse(_) => "tool_use",
             StreamChunk::InvalidToolUse { .. } => "invalid_tool_use",
             StreamChunk::Usage { .. } => "usage",
+            StreamChunk::UsageMeta { .. } => "usage_meta",
             StreamChunk::Finish { .. } => "finish",
             StreamChunk::Failed(_) => "failed",
             StreamChunk::Done => "done",

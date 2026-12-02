@@ -138,6 +138,22 @@ pub const MODEL_CONTEXT_LIMITS: &[ModelContextLimits] = &[
         context_window: 1_000_000,
         max_output_tokens: 40_000,
     },
+    // Gemini 4 / 3.x (Command Code & Google)
+    ModelContextLimits {
+        pattern: "gemini-4",
+        context_window: 1_000_000,
+        max_output_tokens: 65_536,
+    },
+    ModelContextLimits {
+        pattern: "gemini-3.8-flash",
+        context_window: 1_000_000,
+        max_output_tokens: 65_536,
+    },
+    ModelContextLimits {
+        pattern: "gemini-3.",
+        context_window: 1_000_000,
+        max_output_tokens: 65_536,
+    },
     // Gemini 1.5 Pro
     ModelContextLimits {
         pattern: "gemini-1.5-pro",
@@ -162,6 +178,12 @@ pub const MODEL_CONTEXT_LIMITS: &[ModelContextLimits] = &[
         context_window: 1_000_000,
         max_output_tokens: 8192,
     },
+    // DeepSeek V4
+    ModelContextLimits {
+        pattern: "deepseek-v4",
+        context_window: 1_000_000,
+        max_output_tokens: 65_536,
+    },
     // DeepSeek V3
     ModelContextLimits {
         pattern: "deepseek-v3",
@@ -173,6 +195,12 @@ pub const MODEL_CONTEXT_LIMITS: &[ModelContextLimits] = &[
         pattern: "deepseek-r1",
         context_window: 64_000,
         max_output_tokens: 8192,
+    },
+    // Qwen 4 Max
+    ModelContextLimits {
+        pattern: "qwen4-max",
+        context_window: 1_000_000,
+        max_output_tokens: 32_768,
     },
     // Qwen 2.5
     ModelContextLimits {

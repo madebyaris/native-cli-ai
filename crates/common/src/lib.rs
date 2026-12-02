@@ -3,6 +3,7 @@ pub mod event;
 pub mod message;
 pub mod model_caps;
 pub mod pricing;
+pub mod secrets;
 pub mod session;
 pub mod todo;
 pub mod tool;

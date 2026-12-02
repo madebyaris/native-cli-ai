@@ -16,7 +16,7 @@ use nca_core::skills::SkillCatalog;
 use nca_runtime::memory_store::{MemoryNote, MemoryStore};
 use nca_tui::Repl;
 use nca_tui::{build_resumed_session_runtime, build_session_runtime};
-use std::io::{IsTerminal, stdin, stdout};
+use std::io::{IsTerminal, Read as _, stdin, stdout};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stream::{StreamMode, spawn_stream_task};
@@ -51,6 +51,10 @@ struct Cli {
     #[arg(long)]
     run: bool,
 
+    /// Override the active provider (e.g. minimax, commandcode, openai, anthropic, openrouter, alibaba, custom)
+    #[arg(long)]
+    provider: Option<String>,
+
     /// Override the default model
     #[arg(long)]
     model: Option<String>,
@@ -63,9 +67,9 @@ struct Cli {
     #[arg(long, default_value = "5120")]
     thinking_budget: u32,
 
-    /// Max response tokens
-    #[arg(long, default_value = "8192")]
-    max_tokens: u32,
+    /// Max response tokens (overrides config when set)
+    #[arg(long)]
+    max_tokens: Option<u32>,
 
     /// Verbose debug logging
     #[arg(short, long)]
@@ -96,6 +100,61 @@ struct Cli {
     session_id: Option<String>,
 }
 
+#[derive(clap::Args, Debug)]
+struct RunCommandArgs {
+    /// Prompt text (optional when passing positional prompt or `-p payload.json`)
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Positional prompt text
+    prompt_arg: Option<String>,
+    /// OpenAI-style JSON payload file (`messages` array or object) for raw mode
+    #[arg(short = 'p', long = "payload")]
+    payload: Option<PathBuf>,
+    /// Override active provider (e.g. commandcode, openai, anthropic, openrouter)
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long, value_enum, default_value_t = StreamMode::Human)]
+    stream: StreamMode,
+    /// Model ID (repeatable with `--raw`, e.g. `-m google/gemini-3.8-flash -m Qwen/Qwen4-Max`)
+    #[arg(short = 'm', long = "model")]
+    model: Vec<String>,
+    /// Raw completion mode: no agent system prompt, no workspace context, no tools
+    #[arg(long)]
+    raw: bool,
+    /// System prompt text or path to a file (raw mode)
+    #[arg(long)]
+    system: Option<String>,
+    /// Max output tokens (raw mode or one-shot override)
+    #[arg(long)]
+    max_tokens: Option<u32>,
+    /// Reasoning effort level (e.g. low, medium, high)
+    #[arg(long)]
+    reasoning_effort: Option<String>,
+    /// Sampling temperature
+    #[arg(long)]
+    temperature: Option<f32>,
+    /// Nucleus sampling top_p
+    #[arg(long)]
+    top_p: Option<f32>,
+    /// Directory to write one `<model>.md` file per model (raw mode)
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Append per-call JSONL metrics and cost to this file (raw mode)
+    #[arg(long)]
+    log: Option<PathBuf>,
+    /// Stop before any call that would exceed this cumulative USD budget (raw mode)
+    #[arg(long)]
+    max_cost: Option<f64>,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    safe: bool,
+    #[arg(long, value_enum)]
+    permission_mode: Option<CliPermissionMode>,
+    #[arg(long, hide = true)]
+    session_id: Option<String>,
+}
+
 #[derive(clap::Subcommand, Debug)]
 enum Command {
     /// Serve the Agent Client Protocol on stdin/stdout (T3 Code, Zed, Termul, ...)
@@ -107,22 +166,7 @@ enum Command {
         #[arg(long, value_enum)]
         permission_mode: Option<CliPermissionMode>,
     },
-    Run {
-        #[arg(long)]
-        prompt: String,
-        #[arg(long, value_enum, default_value_t = StreamMode::Human)]
-        stream: StreamMode,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        json: bool,
-        #[arg(long)]
-        safe: bool,
-        #[arg(long, value_enum)]
-        permission_mode: Option<CliPermissionMode>,
-        #[arg(long, hide = true)]
-        session_id: Option<String>,
-    },
+    Run(Box<RunCommandArgs>),
     #[command(hide = true)]
     Serve {
         #[arg(long)]
@@ -223,6 +267,19 @@ enum Command {
         json: bool,
     },
     Models {
+        #[arg(long)]
+        json: bool,
+        /// Query live model catalog for a specific provider (e.g. commandcode, openrouter, openai)
+        #[arg(long)]
+        provider: Option<String>,
+        /// Case-insensitive substring filter for model IDs
+        #[arg(long)]
+        grep: Option<String>,
+    },
+    /// Scan a file or directory for accidental API key or secret leaks
+    CheckLeaks {
+        /// File or directory path to scan
+        path: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -378,10 +435,28 @@ async fn main() -> ExitCode {
     match try_main().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error}");
+            let safe = nca_common::secrets::redact_env_secrets(&error.to_string());
+            eprintln!("Error: {safe}");
             classify_exit_code(&error)
         }
     }
+}
+
+fn apply_provider_cli_override(config: &mut NcaConfig, raw: &str) -> anyhow::Result<()> {
+    let kind = ProviderKind::from_cli_name(raw)
+        .or_else(|| ProviderKind::parse_display_name(raw))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown provider `{raw}`; expected one of: {}",
+                ProviderKind::ALL
+                    .iter()
+                    .map(|p| p.cli_name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+    config.set_default_provider(kind);
+    Ok(())
 }
 
 async fn try_main() -> anyhow::Result<()> {
@@ -397,11 +472,17 @@ async fn try_main() -> anyhow::Result<()> {
     let mut config = NcaConfig::load()?;
     let orchestration_context = OrchestrationContext::from_env();
 
+    if let Some(provider) = &cli.provider {
+        apply_provider_cli_override(&mut config, provider)?;
+    }
+
     if let Some(model) = &cli.model {
         config.apply_model_override(model);
     }
 
-    config.model.max_tokens = cli.max_tokens;
+    if let Some(max_tokens) = cli.max_tokens {
+        config.model.max_tokens = max_tokens;
+    }
     if cli.enable_thinking {
         config.model.enable_thinking = true;
         config.model.thinking_budget = cli.thinking_budget;
@@ -433,34 +514,97 @@ async fn try_main() -> anyhow::Result<()> {
             )
             .await?;
         }
-        Some(Command::Run {
-            prompt,
-            stream,
-            model,
-            json,
-            safe,
-            permission_mode,
-            session_id,
-        }) => {
-            if let Some(model) = model {
-                config.apply_model_override(&model);
+        Some(Command::Run(run_args)) => {
+            let RunCommandArgs {
+                prompt,
+                prompt_arg,
+                payload,
+                provider,
+                stream,
+                model,
+                raw,
+                system,
+                max_tokens,
+                reasoning_effort,
+                temperature,
+                top_p,
+                out,
+                log,
+                max_cost,
+                json,
+                safe,
+                permission_mode,
+                session_id,
+            } = *run_args;
+            if let Some(provider_name) = provider {
+                apply_provider_cli_override(&mut config, &provider_name)?;
             }
-            if let Some(mode) = permission_mode {
-                config.permissions.mode = mode.into();
+            let effective_max_tokens = max_tokens.or(cli.max_tokens);
+            if let Some(mt) = effective_max_tokens {
+                config.model.max_tokens = mt;
             }
-            run_one_shot(
-                config,
-                &workspace_root,
-                &prompt,
-                OneShotOptions {
-                    stream,
-                    json,
-                    safe,
-                    session_id,
-                    orchestration_context: orchestration_context.clone(),
-                },
-            )
-            .await?;
+            if raw {
+                run_raw_command(
+                    config,
+                    &workspace_root,
+                    RawCliArgs {
+                        prompt: prompt.or(prompt_arg),
+                        payload,
+                        models: model,
+                        system,
+                        max_tokens: effective_max_tokens,
+                        reasoning_effort,
+                        temperature,
+                        top_p,
+                        out,
+                        log,
+                        max_cost,
+                        json: json || cli.json,
+                    },
+                )
+                .await?;
+            } else {
+                if payload.is_some()
+                    || system.is_some()
+                    || out.is_some()
+                    || log.is_some()
+                    || max_cost.is_some()
+                    || reasoning_effort.is_some()
+                    || temperature.is_some()
+                    || top_p.is_some()
+                {
+                    anyhow::bail!(
+                        "flags --payload/-p, --system, --out, --log, --max-cost, --reasoning-effort, --temperature, and --top-p require `--raw`"
+                    );
+                }
+                if model.len() > 1 {
+                    anyhow::bail!(
+                        "multiple -m/--model values require `--raw` (e.g. `nca run --raw -m model1 -m model2 ...`)"
+                    );
+                }
+                if let Some(single_model) = model.into_iter().next() {
+                    config.apply_model_override(&single_model);
+                }
+                if let Some(mode) = permission_mode {
+                    config.permissions.mode = mode.into();
+                }
+                let prompt_text = prompt.or(prompt_arg).ok_or_else(|| {
+                    anyhow::anyhow!("missing prompt; pass `--prompt <TEXT>` or a positional prompt")
+                })?;
+                run_one_shot(
+                    config,
+                    &workspace_root,
+                    &prompt_text,
+                    OneShotOptions {
+                        stream,
+                        json: json || cli.json,
+                        safe: safe || cli.safe,
+                        session_id,
+                        orchestration_context: orchestration_context.clone(),
+                    },
+                )
+                .await?;
+            }
         }
         Some(Command::Serve {
             prompt,
@@ -597,8 +741,20 @@ async fn try_main() -> anyhow::Result<()> {
                 add_memory_note(&config, &workspace_root, &kind, &text, json).await?
             }
         },
-        Some(Command::Models { json }) => {
-            show_models(&config, json)?;
+        Some(Command::Models {
+            json,
+            provider,
+            grep,
+        }) => {
+            if provider.is_some() || grep.is_some() {
+                show_provider_models_live(&config, provider.as_deref(), grep.as_deref(), json)
+                    .await?;
+            } else {
+                show_models(&config, json)?;
+            }
+        }
+        Some(Command::CheckLeaks { path, json }) => {
+            run_check_leaks(&path, json)?;
         }
         Some(Command::Doctor { json }) => {
             show_doctor(&config, &workspace_root, json)?;
@@ -1697,7 +1853,7 @@ async fn autoresearch_once(program: PathBuf, workspace: PathBuf) -> anyhow::Resu
 
 fn show_config(config: &NcaConfig, workspace_root: &Path, json: bool) -> anyhow::Result<()> {
     if json {
-        print_json(config, false)?;
+        print_json(&config.redacted_for_display(), false)?;
     } else {
         println!(
             "Global config: {}",
@@ -1905,6 +2061,12 @@ fn classify_exit_code(error: &anyhow::Error) -> ExitCode {
     } else if combined.contains("run cancelled") {
         EXIT_CANCELLED
     } else if combined.contains("missing minimax api key")
+        || combined.contains("missing command code api key")
+        || combined.contains("missing openai api key")
+        || combined.contains("missing anthropic api key")
+        || combined.contains("missing openrouter api key")
+        || combined.contains("missing alibaba api key")
+        || combined.contains("missing custom provider api key")
         || combined.contains("failed to parse config file")
         || combined.contains("unable to determine the home directory")
         || combined.contains("invalid workspace root")
@@ -1914,6 +2076,8 @@ fn classify_exit_code(error: &anyhow::Error) -> ExitCode {
         || combined.contains("tool `")
         || combined.contains("empty response")
         || combined.contains("turn budget exceeded")
+        || combined.contains("not included in your current plan")
+        || combined.contains("budget_exceeded")
     {
         EXIT_RUNTIME
     } else {
@@ -1921,6 +2085,325 @@ fn classify_exit_code(error: &anyhow::Error) -> ExitCode {
     };
 
     ExitCode::from(code)
+}
+
+struct RawCliArgs {
+    prompt: Option<String>,
+    payload: Option<PathBuf>,
+    models: Vec<String>,
+    system: Option<String>,
+    max_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    out: Option<PathBuf>,
+    log: Option<PathBuf>,
+    max_cost: Option<f64>,
+    json: bool,
+}
+
+#[derive(serde::Serialize)]
+struct RawModelJsonOutput {
+    #[serde(flatten)]
+    record: nca_core::raw::RawCallRecord,
+    text: String,
+}
+
+#[derive(serde::Serialize)]
+struct RawRunJsonOutput {
+    provider: String,
+    total_cost_usd: f64,
+    budget_exceeded: bool,
+    results: Vec<RawModelJsonOutput>,
+}
+
+async fn run_raw_command(
+    config: NcaConfig,
+    workspace_root: &Path,
+    args: RawCliArgs,
+) -> anyhow::Result<()> {
+    use nca_common::message::Message;
+    use nca_core::provider::ChatOptions;
+    use nca_core::provider::factory::build_provider;
+    use nca_core::raw::{
+        RawRunConfig, apply_system_message, load_payload_file, resolve_system_arg,
+        run_raw_completions,
+    };
+
+    let payload = match &args.payload {
+        Some(path) => Some(load_payload_file(path)?),
+        None => None,
+    };
+
+    let mut messages = payload
+        .as_ref()
+        .map(|p| p.messages.clone())
+        .unwrap_or_default();
+
+    if let Some(sys_arg) = &args.system {
+        let sys_text = resolve_system_arg(sys_arg)?;
+        apply_system_message(&mut messages, sys_text);
+    }
+
+    if let Some(prompt_text) = args.prompt {
+        messages.push(Message::user(prompt_text));
+    } else if messages.is_empty() && !stdin().is_terminal() {
+        let mut buf = String::new();
+        stdin().read_to_string(&mut buf)?;
+        if !buf.trim().is_empty() {
+            messages.push(Message::user(buf));
+        }
+    }
+
+    if messages.is_empty() {
+        anyhow::bail!("raw mode requires a prompt, `-p payload.json`, or piped stdin");
+    }
+
+    let models: Vec<String> = if !args.models.is_empty() {
+        args.models
+    } else if let Some(m) = payload.as_ref().and_then(|p| p.model.clone()) {
+        vec![m]
+    } else {
+        vec![config.model.default_model.clone()]
+    };
+
+    let options = ChatOptions {
+        max_tokens: args
+            .max_tokens
+            .or_else(|| payload.as_ref().and_then(|p| p.max_tokens)),
+        temperature: args
+            .temperature
+            .or_else(|| payload.as_ref().and_then(|p| p.temperature)),
+        top_p: args
+            .top_p
+            .or_else(|| payload.as_ref().and_then(|p| p.top_p)),
+        reasoning_effort: args
+            .reasoning_effort
+            .or_else(|| payload.as_ref().and_then(|p| p.reasoning_effort.clone())),
+        extra_headers: Default::default(),
+    };
+
+    let provider = build_provider(&config).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let mut raw_cfg = RawRunConfig::new(
+        config.provider.default,
+        models,
+        messages,
+        config.model.max_tokens,
+    );
+    raw_cfg.options = options;
+    raw_cfg.out_dir = args.out.clone();
+    raw_cfg.log_path = args.log.clone();
+    raw_cfg.max_cost_usd = args.max_cost;
+    raw_cfg.price_overrides = config.pricing.clone();
+    raw_cfg.workspace_root = workspace_root.to_path_buf();
+
+    let summary = run_raw_completions(provider.as_ref(), &raw_cfg).await?;
+
+    if args.json {
+        let out = RawRunJsonOutput {
+            provider: config.provider.default.cli_name().to_string(),
+            total_cost_usd: summary.total_cost_usd,
+            budget_exceeded: summary.budget_exceeded,
+            results: summary
+                .results
+                .iter()
+                .map(|r| RawModelJsonOutput {
+                    record: r.record.clone(),
+                    text: r.text.clone(),
+                })
+                .collect(),
+        };
+        print_json(&out, false)?;
+    } else if args.out.is_some() {
+        for r in &summary.results {
+            let cost_str = r
+                .record
+                .cost_usd
+                .map(|c| format!("${c:.4}"))
+                .unwrap_or_else(|| "n/a".into());
+            if r.record.status == "ok" {
+                println!(
+                    "{} -> {} (in={}, out={}, cost={}, {}ms{})",
+                    r.record.model,
+                    r.record.output_file.as_deref().unwrap_or("-"),
+                    r.record.input_tokens,
+                    r.record.output_tokens,
+                    cost_str,
+                    r.record.latency_ms,
+                    if r.record.retries > 0 {
+                        format!(", retries={}", r.record.retries)
+                    } else {
+                        String::new()
+                    }
+                );
+            } else {
+                eprintln!(
+                    "{} [{}]: {}",
+                    r.record.model,
+                    r.record.status,
+                    r.record.error.as_deref().unwrap_or("failed")
+                );
+            }
+        }
+    } else if summary.results.len() == 1 {
+        let r = &summary.results[0];
+        if r.record.status == "ok" {
+            print!("{}", r.text);
+            if !r.text.ends_with('\n') {
+                println!();
+            }
+        } else {
+            eprintln!(
+                "{} [{}]: {}",
+                r.record.model,
+                r.record.status,
+                r.record.error.as_deref().unwrap_or("failed")
+            );
+        }
+    } else {
+        for r in &summary.results {
+            if r.record.status == "ok" {
+                println!("=== {} ===", r.record.model);
+                print!("{}", r.text);
+                if !r.text.ends_with('\n') {
+                    println!();
+                }
+                println!();
+            } else {
+                eprintln!(
+                    "=== {} [{}] ===\n{}",
+                    r.record.model,
+                    r.record.status,
+                    r.record.error.as_deref().unwrap_or("failed")
+                );
+            }
+        }
+    }
+
+    if summary.has_failures() {
+        let first_err = summary
+            .results
+            .iter()
+            .find_map(|r| r.record.error.clone())
+            .unwrap_or_else(|| "one or more raw completion calls failed".into());
+        anyhow::bail!("{first_err}");
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct ProviderCatalogJsonOutput {
+    provider: String,
+    base_url: String,
+    filter: Option<String>,
+    models: Vec<nca_runtime::model_limits_api::DiscoveredModel>,
+}
+
+async fn show_provider_models_live(
+    config: &NcaConfig,
+    provider_arg: Option<&str>,
+    grep: Option<&str>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let provider = match provider_arg {
+        Some(name) => ProviderKind::from_cli_name(name)
+            .or_else(|| ProviderKind::parse_display_name(name))
+            .ok_or_else(|| anyhow::anyhow!("unknown provider `{name}`"))?,
+        None => config.provider.default,
+    };
+    let plan_cache = nca_core::provider::plan_cache::PlanBlockedCache::default_location();
+    let mut models = nca_runtime::model_limits_api::fetch_provider_models_detailed(
+        config,
+        provider,
+        plan_cache.as_ref(),
+    )
+    .await;
+
+    if let Some(needle) = grep {
+        let needle_lower = needle.to_ascii_lowercase();
+        models.retain(|m| m.id.to_ascii_lowercase().contains(&needle_lower));
+    }
+
+    if json {
+        let payload = ProviderCatalogJsonOutput {
+            provider: provider.cli_name().to_string(),
+            base_url: config.provider.base_url_for(provider).to_string(),
+            filter: grep.map(String::from),
+            models,
+        };
+        print_json(&payload, false)?;
+    } else {
+        println!(
+            "Provider: {} ({})",
+            provider.display_name(),
+            config.provider.base_url_for(provider)
+        );
+        if models.is_empty() {
+            println!("  (no matching models)");
+        } else {
+            for m in &models {
+                let ep = m
+                    .endpoint
+                    .as_deref()
+                    .map(|e| format!("  [{e}]"))
+                    .unwrap_or_default();
+                let blocked = if m.plan_blocked {
+                    format!(
+                        "  [PLAN-BLOCKED: {}]",
+                        m.blocked_reason.as_deref().unwrap_or("MODEL_NOT_IN_PLAN")
+                    )
+                } else {
+                    String::new()
+                };
+                println!("  {}{}{}", m.id, ep, blocked);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct CheckLeaksOutput {
+    path: String,
+    clean: bool,
+    findings: Vec<nca_common::secrets::LeakFinding>,
+}
+
+fn run_check_leaks(path: &Path, json: bool) -> anyhow::Result<()> {
+    let env_secrets = nca_common::secrets::collect_named_env_secrets(&[]);
+    let findings = nca_common::secrets::scan_path_for_leaks(path, &env_secrets)
+        .map_err(|err| anyhow::anyhow!("failed to scan {}: {err}", path.display()))?;
+    let clean = findings.is_empty();
+
+    if json {
+        let out = CheckLeaksOutput {
+            path: path.display().to_string(),
+            clean,
+            findings: findings.clone(),
+        };
+        print_json(&out, false)?;
+    } else if clean {
+        println!("No secret leaks found in {}", path.display());
+    } else {
+        eprintln!(
+            "Found {} potential secret leak(s) in {}:",
+            findings.len(),
+            path.display()
+        );
+        for f in &findings {
+            eprintln!("  {}:{} [{}]", f.path.display(), f.line, f.label);
+        }
+    }
+
+    if !clean {
+        anyhow::bail!(
+            "detected {} potential secret leak(s) in {}",
+            findings.len(),
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1941,10 +2424,96 @@ mod tests {
                 .expect("should parse run subcommand");
 
         match cli.command {
-            Some(Command::Run { model, .. }) => {
-                assert_eq!(model.as_deref(), Some("MiniMax-M2.5"));
+            Some(Command::Run(args)) => {
+                assert_eq!(args.model, vec!["MiniMax-M2.5".to_string()]);
             }
             _ => panic!("expected run subcommand"),
         }
+    }
+
+    #[test]
+    fn parses_raw_mode_flags_and_repeatable_models() {
+        let cli = Cli::try_parse_from([
+            "nca",
+            "run",
+            "--raw",
+            "--provider",
+            "commandcode",
+            "--system",
+            "brief.md",
+            "--max-tokens",
+            "16000",
+            "--reasoning-effort",
+            "low",
+            "--temperature",
+            "0.4",
+            "--top-p",
+            "0.9",
+            "-m",
+            "google/gemini-3.8-flash",
+            "-m",
+            "Qwen/Qwen4-Max",
+            "--out",
+            "results/",
+            "--log",
+            "calls.jsonl",
+            "--max-cost",
+            "1.5",
+            "Write headlines",
+        ])
+        .expect("should parse raw mode run subcommand");
+
+        match cli.command {
+            Some(Command::Run(args)) => {
+                assert!(args.raw);
+                assert_eq!(args.provider.as_deref(), Some("commandcode"));
+                assert_eq!(args.system.as_deref(), Some("brief.md"));
+                assert_eq!(args.max_tokens, Some(16000));
+                assert_eq!(args.reasoning_effort.as_deref(), Some("low"));
+                assert_eq!(args.temperature, Some(0.4));
+                assert_eq!(args.top_p, Some(0.9));
+                assert_eq!(
+                    args.model,
+                    vec![
+                        "google/gemini-3.8-flash".to_string(),
+                        "Qwen/Qwen4-Max".to_string()
+                    ]
+                );
+                assert_eq!(args.out, Some(PathBuf::from("results/")));
+                assert_eq!(args.log, Some(PathBuf::from("calls.jsonl")));
+                assert_eq!(args.max_cost, Some(1.5));
+                assert_eq!(args.prompt_arg.as_deref(), Some("Write headlines"));
+            }
+            _ => panic!("expected run subcommand"),
+        }
+    }
+
+    #[test]
+    fn parses_models_provider_and_grep_and_check_leaks() {
+        let cli = Cli::try_parse_from([
+            "nca",
+            "models",
+            "--provider",
+            "commandcode",
+            "--grep",
+            "gemini",
+            "--json",
+        ])
+        .expect("parse models");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Models {
+                json: true,
+                provider: Some(ref p),
+                grep: Some(ref g),
+            }) if p == "commandcode" && g == "gemini"
+        ));
+
+        let cli2 =
+            Cli::try_parse_from(["nca", "check-leaks", "results/"]).expect("parse check-leaks");
+        assert!(matches!(
+            cli2.command,
+            Some(Command::CheckLeaks { ref path, json: false }) if path == Path::new("results/")
+        ));
     }
 }

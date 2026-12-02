@@ -264,6 +264,12 @@ impl NcaConfig {
         if let Some(model) = env_val("DASHSCOPE_MODEL").or_else(|| env_val("ALIBABA_MODEL")) {
             self.provider.alibaba.model = model;
         }
+        if let Some(base_url) = env_val("COMMAND_CODE_BASE_URL") {
+            self.provider.commandcode.base_url = base_url;
+        }
+        if let Some(model) = env_val("COMMAND_CODE_MODEL") {
+            self.provider.commandcode.model = model;
+        }
         if let Some(raw) = env_val("CUSTOM_PROVIDER_COMPATIBILITY")
             && let Some(compatibility) = ProviderCompatibility::from_cli_name(&raw)
         {
@@ -302,6 +308,7 @@ impl NcaConfig {
     }
 
     /// Set the API key stored in config for a provider (workspace save may persist it).
+    /// Note: Command Code keys are environment-only and are never persisted in config.
     pub fn set_provider_api_key(&mut self, provider: ProviderKind, key: impl Into<String>) {
         let key = key.into();
         match provider {
@@ -311,6 +318,9 @@ impl NcaConfig {
             ProviderKind::OpenRouter => self.provider.openrouter.api_key = Some(key),
             ProviderKind::Custom => self.provider.custom.api_key = Some(key),
             ProviderKind::Alibaba => self.provider.alibaba.api_key = Some(key),
+            ProviderKind::CommandCode => {
+                // Env-only by design: COMMAND_CODE_API_KEY must never be stored in config.
+            }
         }
     }
 
@@ -323,7 +333,26 @@ impl NcaConfig {
             ProviderKind::OpenRouter => self.provider.openrouter.base_url = base_url,
             ProviderKind::Custom => self.provider.custom.base_url = base_url,
             ProviderKind::Alibaba => self.provider.alibaba.base_url = base_url,
+            ProviderKind::CommandCode => self.provider.commandcode.base_url = base_url,
         }
+    }
+
+    /// Return a copy of this config safe to print or serialize to logs/stdout:
+    /// any inline API keys are replaced with `"[REDACTED]"`.
+    pub fn redacted_for_display(&self) -> Self {
+        let mut copy = self.clone();
+        let redact_opt = |opt: &mut Option<String>| {
+            if opt.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                *opt = Some("[REDACTED]".to_string());
+            }
+        };
+        redact_opt(&mut copy.provider.minimax.api_key);
+        redact_opt(&mut copy.provider.openai.api_key);
+        redact_opt(&mut copy.provider.anthropic.api_key);
+        redact_opt(&mut copy.provider.openrouter.api_key);
+        redact_opt(&mut copy.provider.custom.api_key);
+        redact_opt(&mut copy.provider.alibaba.api_key);
+        copy
     }
 
     pub fn set_custom_compatibility(&mut self, compatibility: ProviderCompatibility) {
@@ -961,6 +990,8 @@ pub struct ProviderConfig {
     pub custom: CustomProviderConfig,
     #[serde(default)]
     pub alibaba: AlibabaConfig,
+    #[serde(default)]
+    pub commandcode: CommandCodeConfig,
 }
 
 impl Default for ProviderConfig {
@@ -973,6 +1004,7 @@ impl Default for ProviderConfig {
             openrouter: OpenRouterConfig::default(),
             custom: CustomProviderConfig::default(),
             alibaba: AlibabaConfig::default(),
+            commandcode: CommandCodeConfig::default(),
         }
     }
 }
@@ -1001,6 +1033,12 @@ impl ProviderConfig {
         if let Some(alibaba) = partial.alibaba {
             self.alibaba.merge(alibaba);
         }
+        if let Some(commandcode) = partial.commandcode {
+            self.commandcode.merge(commandcode);
+        }
+        if let Some(model) = partial.model {
+            self.set_model_for_default(model);
+        }
     }
 
     pub fn active_model(&self) -> &str {
@@ -1011,6 +1049,7 @@ impl ProviderConfig {
             ProviderKind::OpenAi => &self.openai.model,
             ProviderKind::Custom => &self.custom.model,
             ProviderKind::Alibaba => &self.alibaba.model,
+            ProviderKind::CommandCode => &self.commandcode.model,
         }
     }
 
@@ -1027,6 +1066,7 @@ impl ProviderConfig {
             ProviderKind::OpenAi => self.openai.model = model,
             ProviderKind::Custom => self.custom.model = model,
             ProviderKind::Alibaba => self.alibaba.model = model,
+            ProviderKind::CommandCode => self.commandcode.model = model,
         }
     }
 
@@ -1038,6 +1078,7 @@ impl ProviderConfig {
             ProviderKind::OpenAi => &self.openai.model,
             ProviderKind::Custom => &self.custom.model,
             ProviderKind::Alibaba => &self.alibaba.model,
+            ProviderKind::CommandCode => &self.commandcode.model,
         }
     }
 
@@ -1049,6 +1090,7 @@ impl ProviderConfig {
             ProviderKind::OpenAi => &self.openai.base_url,
             ProviderKind::Custom => &self.custom.base_url,
             ProviderKind::Alibaba => &self.alibaba.base_url,
+            ProviderKind::CommandCode => &self.commandcode.base_url,
         }
     }
 
@@ -1060,6 +1102,7 @@ impl ProviderConfig {
             ProviderKind::OpenAi => &self.openai.api_key_env,
             ProviderKind::Custom => &self.custom.api_key_env,
             ProviderKind::Alibaba => &self.alibaba.api_key_env,
+            ProviderKind::CommandCode => &self.commandcode.api_key_env,
         }
     }
 
@@ -1071,6 +1114,7 @@ impl ProviderConfig {
             ProviderKind::OpenAi => self.openai.resolve_api_key().is_some(),
             ProviderKind::Custom => self.custom.resolve_api_key().is_some(),
             ProviderKind::Alibaba => self.alibaba.resolve_api_key().is_some(),
+            ProviderKind::CommandCode => self.commandcode.resolve_api_key().is_some(),
         }
     }
 
@@ -1091,16 +1135,18 @@ pub enum ProviderKind {
     Anthropic,
     OpenAi,
     Alibaba,
+    CommandCode,
     Custom,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 6] = [
+    pub const ALL: [ProviderKind; 7] = [
         ProviderKind::MiniMax,
         ProviderKind::OpenAi,
         ProviderKind::Anthropic,
         ProviderKind::OpenRouter,
         ProviderKind::Alibaba,
+        ProviderKind::CommandCode,
         ProviderKind::Custom,
     ];
 
@@ -1112,6 +1158,9 @@ impl ProviderKind {
             "anthropic" | "claude" => Some(Self::Anthropic),
             "openrouter" | "open-router" => Some(Self::OpenRouter),
             "alibaba" | "dashscope" | "qwen" => Some(Self::Alibaba),
+            "commandcode" | "command-code" | "command_code" | "command code" | "cmd" => {
+                Some(Self::CommandCode)
+            }
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -1123,6 +1172,7 @@ impl ProviderKind {
             "anthropic" => Self::Anthropic,
             "openai" => Self::OpenAi,
             "alibaba" | "dashscope" | "qwen" => Self::Alibaba,
+            "commandcode" | "command-code" | "command_code" | "cmd" => Self::CommandCode,
             "custom" => Self::Custom,
             _ => Self::MiniMax,
         }
@@ -1135,7 +1185,21 @@ impl ProviderKind {
             ProviderKind::Anthropic => "Anthropic",
             ProviderKind::OpenAi => "OpenAI",
             ProviderKind::Alibaba => "Alibaba",
+            ProviderKind::CommandCode => "CommandCode",
             ProviderKind::Custom => "Custom",
+        }
+    }
+
+    /// Canonical lowercase CLI identifier for this provider.
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            ProviderKind::MiniMax => "minimax",
+            ProviderKind::OpenRouter => "openrouter",
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::OpenAi => "openai",
+            ProviderKind::Alibaba => "alibaba",
+            ProviderKind::CommandCode => "commandcode",
+            ProviderKind::Custom => "custom",
         }
     }
 
@@ -1410,6 +1474,69 @@ impl OpenRouterConfig {
         }
         if let Some(app_name) = partial.app_name {
             self.app_name = Some(app_name);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandCodeConfig {
+    /// Environment variable holding the Command Code API key (env-only, never stored in config).
+    pub api_key_env: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl Default for CommandCodeConfig {
+    fn default() -> Self {
+        Self {
+            api_key_env: "COMMAND_CODE_API_KEY".into(),
+            base_url: "https://api.commandcode.ai/provider/v1".into(),
+            model: "google/gemini-3.8-flash".into(),
+            temperature: None,
+            top_p: None,
+            reasoning_effort: None,
+            extra_headers: BTreeMap::new(),
+        }
+    }
+}
+
+impl CommandCodeConfig {
+    /// Resolve the Command Code API key strictly from the environment variable.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        env::var(&self.api_key_env)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    fn merge(&mut self, partial: PartialCommandCodeConfig) {
+        if let Some(api_key_env) = partial.api_key_env {
+            self.api_key_env = api_key_env;
+        }
+        if let Some(base_url) = partial.base_url {
+            self.base_url = base_url;
+        }
+        if let Some(model) = partial.model {
+            self.model = model;
+        }
+        if let Some(temperature) = partial.temperature {
+            self.temperature = Some(temperature);
+        }
+        if let Some(top_p) = partial.top_p {
+            self.top_p = Some(top_p);
+        }
+        if let Some(reasoning_effort) = partial.reasoning_effort {
+            self.reasoning_effort = Some(reasoning_effort);
+        }
+        if let Some(extra_headers) = partial.extra_headers {
+            self.extra_headers.extend(extra_headers);
         }
     }
 }
@@ -2020,13 +2147,27 @@ struct PartialUiConfig {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 struct PartialProviderConfig {
+    #[serde(alias = "name")]
     default: Option<ProviderKind>,
+    model: Option<String>,
     minimax: Option<PartialMiniMaxConfig>,
     openai: Option<PartialOpenAiConfig>,
     anthropic: Option<PartialAnthropicConfig>,
     openrouter: Option<PartialOpenRouterConfig>,
     custom: Option<PartialCustomProviderConfig>,
     alibaba: Option<PartialAlibabaConfig>,
+    commandcode: Option<PartialCommandCodeConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct PartialCommandCodeConfig {
+    api_key_env: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    reasoning_effort: Option<String>,
+    extra_headers: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -2639,7 +2780,43 @@ onboarding_completed = true
         config.provider.anthropic.api_key_env = "__NCA_TEST_NONE__".into();
         config.provider.openrouter.api_key_env = "__NCA_TEST_NONE__".into();
         config.provider.custom.api_key_env = "__NCA_TEST_NONE__".into();
+        config.provider.alibaba.api_key_env = "__NCA_TEST_NONE__".into();
+        config.provider.commandcode.api_key_env = "__NCA_TEST_NONE__".into();
         config
+    }
+
+    #[test]
+    fn commandcode_shorthand_config_and_env_only_key_safety() {
+        let raw = r#"
+[provider]
+name = "commandcode"
+model = "google/gemini-3.8-flash"
+"#;
+        let _guard = EnvGuard::set(&[("COMMAND_CODE_API_KEY", Some("cmd-secret-never-write"))]);
+        let partial: PartialNcaConfig = toml::from_str(raw).expect("parse");
+        let mut config = NcaConfig::default();
+        config.merge(partial);
+        config.apply_env();
+
+        assert_eq!(config.provider.default, ProviderKind::CommandCode);
+        assert_eq!(config.provider.active_model(), "google/gemini-3.8-flash");
+        assert_eq!(
+            config.provider.commandcode.base_url,
+            "https://api.commandcode.ai/provider/v1"
+        );
+        assert_eq!(
+            config.provider.commandcode.resolve_api_key().as_deref(),
+            Some("cmd-secret-never-write")
+        );
+
+        // Attempting to set an inline key for commandcode must not persist it.
+        config.set_provider_api_key(ProviderKind::CommandCode, "cmd-secret-never-write");
+
+        let toml_out = toml::to_string_pretty(&config).expect("serialize toml");
+        let json_out =
+            serde_json::to_string(&config.redacted_for_display()).expect("serialize json");
+        assert!(!toml_out.contains("cmd-secret-never-write"));
+        assert!(!json_out.contains("cmd-secret-never-write"));
     }
 
     #[test]

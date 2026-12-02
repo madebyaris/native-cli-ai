@@ -93,25 +93,55 @@ surface.
 
 ### `nca run`
 
-Run a one-shot task with explicit stream control.
+Run a one-shot agent task, or pass `--raw` for direct raw model completions without agent overhead.
 
 ```bash
 nca run --prompt "..." [OPTIONS]
+nca run --raw [OPTIONS] [PROMPT]
 ```
 
-| Flag | Type | Default | Description |
-|------|------|---------|-------------|
-| `--prompt` | string | **required** | The task to execute |
-| `--stream` | enum | `human` | Stream format: `human`, `ndjson`, `off` |
-| `--model` | string | — | Override model |
-| `--json` | flag | false | Structured JSON output |
-| `--safe` | flag | false | Read-only mode |
-| `--permission-mode` | enum | — | Permission mode |
+| Flag | Short | Type | Default | Description |
+|------|-------|------|---------|-------------|
+| `--prompt` | — | string | — | The task or prompt text (optional when passing positional `[PROMPT]` or `-p`) |
+| `--payload` | `-p` | path | — | OpenAI-style JSON payload file (`messages` array or object) for `--raw` mode |
+| `--provider` | — | string | config | Override active provider (e.g. `commandcode`, `openai`, `anthropic`, `openrouter`) |
+| `--model` | `-m` | string[] | config | Override model; repeatable in `--raw` mode (`-m model1 -m model2`) |
+| `--raw` | — | flag | false | Raw completion mode: no agent system prompt, no workspace context, no tools |
+| `--system` | — | string/path | — | System prompt text or path to a file (`--raw` mode) |
+| `--max-tokens` | — | u32 | config | Max output tokens (defaults to `>= 12000` for `Qwen/Qwen4-Max` on `commandcode`) |
+| `--reasoning-effort` | — | string | — | Reasoning effort level (e.g. `low`, `medium`, `high`) |
+| `--temperature` | — | f32 | — | Sampling temperature |
+| `--top-p` | — | f32 | — | Nucleus sampling `top_p` |
+| `--out` | — | path | — | Directory to write one `<sanitized-model>.md` file per model (`--raw` mode) |
+| `--log` | — | path | — | Append one JSONL record per call with tokens, latency, retries, and USD cost (`--raw` mode) |
+| `--max-cost` | — | f64 | — | Cumulative USD spending cap; stops before any call or retry that would exceed it (`--raw` mode) |
+| `--stream` | — | enum | `human` | Stream format (agent mode): `human`, `ndjson`, `off` |
+| `--json` | — | flag | false | Structured JSON output |
+| `--safe` | — | flag | false | Read-only mode (agent mode) |
+| `--permission-mode` | — | enum | — | Permission mode (agent mode) |
 
 ```bash
+# Agent one-shot run
 nca run --prompt "add input validation" --stream ndjson
 nca run --prompt "analyze code quality" --safe --json
+
+# Raw completion: zero agent prompt, custom system brief, multi-model sweep
+nca run --raw --provider commandcode \
+  --system brief.md \
+  --max-tokens 16000 \
+  --reasoning-effort low \
+  -m google/gemini-3.8-flash \
+  -m Qwen/Qwen4-Max \
+  --out results/ \
+  --log results/calls.jsonl \
+  --max-cost 0.50 \
+  "Write 3 landing-page hero variants."
+
+# Raw completion from an OpenAI-style JSON payload file
+nca run --raw --provider commandcode -p payload.json -m google/gemini-3.8-flash
 ```
+
+In `--raw` mode, if a model returns an empty reply or stops with `finish_reason=length`, `nca` automatically retries **once** with `max_tokens * 2` and fails loudly if the retry is still empty. Transient `429`/`5xx` errors retry with bounded backoff honoring `Retry-After`.
 
 ---
 
@@ -307,10 +337,31 @@ nca memory add "API uses bearer token auth" --kind note
 
 ### `nca models`
 
-List available models for the current provider.
+List configured provider defaults, or query a live provider catalog with optional filtering and cached plan-blocked indicators.
 
 ```bash
 nca models [--json]
+nca models --provider <NAME> [--grep <TEXT>] [--json]
+```
+
+```bash
+nca models --provider commandcode
+nca models --provider commandcode --grep gemini
+nca models --provider commandcode --json
+```
+
+---
+
+### `nca check-leaks`
+
+Scan a file or directory for accidentally leaked API keys (matching configured environment secrets or known provider token patterns). Exits non-zero if any potential leak is detected without printing the raw secret value.
+
+```bash
+nca check-leaks <PATH> [--json]
+```
+
+```bash
+nca check-leaks results/
 ```
 
 ---
