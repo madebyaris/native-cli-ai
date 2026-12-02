@@ -447,6 +447,7 @@ impl SessionSlot {
                 if cancelled || message.contains("run cancelled") {
                     Ok(StopReason::Cancelled)
                 } else if message.contains("output token limit") {
+                    self.notify(translate::text_chunk(message));
                     Ok(StopReason::MaxTokens)
                 } else {
                     Err(TurnError::plain(message))
