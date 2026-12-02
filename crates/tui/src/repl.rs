@@ -390,15 +390,25 @@ impl Repl {
     async fn open_external_editor(
         &self,
         seed: Option<&str>,
-        tui: Option<&Arc<Mutex<TuiSessionState>>>,
+        out: &ReplOutput<'_>,
     ) -> Option<String> {
         let editor_cmd = self.runtime.config().effective_editor_command();
         let temp_path = std::env::temp_dir().join(format!("nca-prompt-{}.txt", std::process::id()));
         std::fs::write(&temp_path, seed.unwrap_or("")).ok()?;
+        let _temp_guard = TempFileGuard(temp_path.clone());
 
+        let tui = match out {
+            ReplOutput::Tui(st) => Some(*st),
+            ReplOutput::Stdio => None,
+        };
         let handed_over = match tui {
             Some(st) => release_terminal(st).await,
             None => true,
+        };
+        let _terminal_guard = if handed_over {
+            tui.map(|st| TerminalRequestGuard(Arc::clone(st)))
+        } else {
+            None
         };
         let status = if handed_over {
             Command::new("sh")
@@ -416,22 +426,26 @@ impl Repl {
                 "the screen could not be handed to the editor",
             ))
         };
-        if let Some(st) = tui {
+        drop(_terminal_guard);
+        if let Some(st) = tui
+            && handed_over
+        {
             reclaim_terminal(st).await;
         }
 
         let content = match status {
             Ok(s) if s.success() => std::fs::read_to_string(&temp_path).ok(),
             Ok(s) => {
-                eprintln!("[editor] `{editor_cmd}` exited with {s}; nothing loaded");
+                out.eprintln(&format!(
+                    "[editor] `{editor_cmd}` exited with {s}; nothing loaded"
+                ));
                 None
             }
             Err(e) => {
-                eprintln!("[editor] Failed to open `{editor_cmd}`: {e}");
+                out.eprintln(&format!("[editor] Failed to open `{editor_cmd}`: {e}"));
                 None
             }
         };
-        let _ = std::fs::remove_file(&temp_path);
         let content = content?.trim().to_string();
         if content.is_empty() {
             None
@@ -1512,11 +1526,7 @@ impl Repl {
             }
             "/editor" => {
                 let seed = if rest.is_empty() { None } else { Some(rest) };
-                let tui = match &out {
-                    ReplOutput::Tui(st) => Some(*st),
-                    ReplOutput::Stdio => None,
-                };
-                match self.open_external_editor(seed, tui).await {
+                match self.open_external_editor(seed, &out).await {
                     Some(text) if !text.is_empty() => {
                         if let ReplOutput::Tui(st) = out {
                             if let Ok(mut g) = st.lock() {
@@ -2228,6 +2238,21 @@ impl Repl {
                 TuiCmd::OpenEditor => {
                     self.handle_command("/editor", ReplOutput::Tui(&tui_state))
                         .await?;
+                    // Discard commands queued during terminal handoff so stray input cannot
+                    // trigger an accidental submit after the editor closes.
+                    let mut exit_requested = false;
+                    while let Ok(stale) = cmd_rx.try_recv() {
+                        if matches!(stale, TuiCmd::Exit) {
+                            exit_requested = true;
+                        }
+                    }
+                    if exit_requested {
+                        if let Ok(mut g) = tui_state.lock() {
+                            g.should_exit = true;
+                            g.mark_dirty();
+                        }
+                        break;
+                    }
                 }
                 TuiCmd::NewSession => {
                     self.handle_command("/new", ReplOutput::Tui(&tui_state))
@@ -2834,9 +2859,38 @@ fn parse_permission_mode(raw: &str) -> Option<PermissionMode> {
     }
 }
 
+/// Removes the temporary prompt file when dropped, even if the editor task is cancelled.
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Ensures `terminal_requested` is cleared if the editor future is cancelled before
+/// `reclaim_terminal` runs, so the UI thread never blocks indefinitely.
+struct TerminalRequestGuard(Arc<Mutex<TuiSessionState>>);
+
+impl Drop for TerminalRequestGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.terminal_requested = false;
+            g.mark_dirty();
+        }
+    }
+}
+
 /// Ask the UI thread for the terminal and wait until it has let go (up to 3 s).
 async fn release_terminal(st: &Arc<Mutex<TuiSessionState>>) -> bool {
-    if let Ok(mut g) = st.lock() {
+    {
+        let Ok(mut g) = st.lock() else {
+            return false;
+        };
+        // Reject a stale acknowledgement left behind by a prior timed-out reclaim.
+        if g.terminal_released {
+            return false;
+        }
         g.terminal_requested = true;
         g.mark_dirty();
     }
@@ -2915,6 +2969,28 @@ mod tests {
         let st = Arc::new(Mutex::new(new_state()));
         assert!(!release_terminal(&st).await);
         assert!(!st.lock().unwrap().terminal_requested);
+    }
+
+    #[tokio::test]
+    async fn stale_release_ack_is_rejected_and_guards_clean_up() {
+        let st = Arc::new(Mutex::new(new_state()));
+        st.lock().unwrap().terminal_released = true;
+        assert!(!release_terminal(&st).await);
+
+        st.lock().unwrap().terminal_released = false;
+        st.lock().unwrap().terminal_requested = true;
+        {
+            let _guard = TerminalRequestGuard(Arc::clone(&st));
+        }
+        assert!(!st.lock().unwrap().terminal_requested);
+
+        let path =
+            std::env::temp_dir().join(format!("nca-editor-guard-test-{}.txt", std::process::id()));
+        std::fs::write(&path, "draft").unwrap();
+        {
+            let _guard = TempFileGuard(path.clone());
+        }
+        assert!(!path.exists());
     }
 
     #[test]
