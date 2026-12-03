@@ -70,13 +70,38 @@ impl McpHttpClient {
         url: &str,
         timeout: Duration,
     ) -> Result<Self, String> {
+        Self::connect_search(server_name, url, HeaderMap::new(), timeout)
+    }
+
+    /// Like `connect_anonymous`, but sends `key` as a bearer token on every request.
+    pub(super) fn connect_with_key(
+        server_name: &str,
+        url: &str,
+        key: &str,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut value = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
+            format!("the API key for `{server_name}` is not a valid HTTP header value")
+        })?;
+        value.set_sensitive(true);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, value);
+        Self::connect_search(server_name, url, headers, timeout)
+    }
+
+    fn connect_search(
+        server_name: &str,
+        url: &str,
+        headers: HeaderMap,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         let builder = Client::builder()
             .user_agent(concat!("nca/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none());
         Self::with_client(
             server_name,
             url,
-            HeaderMap::new(),
+            headers,
             builder,
             Instant::now().checked_add(timeout),
         )
