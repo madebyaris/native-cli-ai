@@ -1240,9 +1240,9 @@ pub fn run_blocking(
                         }
 
                         // Options (index 1..n)
-                        for (i, o) in q.options.iter().enumerate() {
+                        for i in 0..q.options.len() {
                             let item_idx = i + 1;
-                            let label = format!("{} ", o.label);
+                            let label = format!("{} ", q.option_label(i));
                             if g.question_modal_index() == item_idx {
                                 lines.push(Line::from(Span::styled(
                                     format!(" ► {}", label.trim()),

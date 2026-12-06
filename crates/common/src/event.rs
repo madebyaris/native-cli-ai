@@ -200,6 +200,37 @@ fn default_allow_custom() -> bool {
     true
 }
 
+/// Marker appended to the option the model recommends.
+pub const RECOMMENDED_MARKER: &str = "(recommend)";
+
+impl InteractiveQuestionPayload {
+    /// Index of the option the model recommends: its `suggested_answer`, matched
+    /// case-insensitively against an option id or label. `None` when the suggestion
+    /// is free text that is not one of the options.
+    pub fn recommended_option_index(&self) -> Option<usize> {
+        let suggested = self.suggested_answer.trim();
+        if suggested.is_empty() {
+            return None;
+        }
+        self.options.iter().position(|option| {
+            option.id.eq_ignore_ascii_case(suggested)
+                || option.label.eq_ignore_ascii_case(suggested)
+        })
+    }
+
+    /// Display label for option `index`, with the recommendation marker when it applies.
+    pub fn option_label(&self, index: usize) -> String {
+        let Some(option) = self.options.get(index) else {
+            return String::new();
+        };
+        if self.recommended_option_index() == Some(index) {
+            format!("{} {RECOMMENDED_MARKER}", option.label)
+        } else {
+            option.label.clone()
+        }
+    }
+}
+
 /// How the user answered an interactive question.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -347,5 +378,59 @@ mod interactive_question_serde_tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+}
+
+#[cfg(test)]
+mod recommendation_tests {
+    use super::*;
+
+    fn question(suggested: &str) -> InteractiveQuestionPayload {
+        InteractiveQuestionPayload {
+            question_id: "q".into(),
+            call_id: "c".into(),
+            prompt: "Pick".into(),
+            options: vec![
+                QuestionOption {
+                    id: "a".into(),
+                    label: "bla bla bla".into(),
+                },
+                QuestionOption {
+                    id: "b".into(),
+                    label: "bli bli bli".into(),
+                },
+                QuestionOption {
+                    id: "c".into(),
+                    label: "bku bku bku".into(),
+                },
+            ],
+            allow_custom: true,
+            suggested_answer: suggested.into(),
+        }
+    }
+
+    #[test]
+    fn recommended_option_matches_id_or_label_case_insensitively() {
+        assert_eq!(question("b").recommended_option_index(), Some(1));
+        assert_eq!(
+            question("  BKU BKU BKU ").recommended_option_index(),
+            Some(2)
+        );
+        assert_eq!(question("A").recommended_option_index(), Some(0));
+    }
+
+    #[test]
+    fn free_text_suggestion_recommends_no_option() {
+        assert_eq!(question("something else").recommended_option_index(), None);
+        assert_eq!(question("   ").recommended_option_index(), None);
+    }
+
+    #[test]
+    fn only_the_recommended_option_gets_the_marker() {
+        let q = question("a");
+        assert_eq!(q.option_label(0), "bla bla bla (recommend)");
+        assert_eq!(q.option_label(1), "bli bli bli");
+        assert_eq!(q.option_label(2), "bku bku bku");
+        assert_eq!(q.option_label(9), "");
     }
 }

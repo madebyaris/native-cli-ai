@@ -6,8 +6,8 @@ use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::schema::v1::{
     CompactionStatus, ConfigOptionUpdate, ContentBlock, CurrentModeUpdate, ElicitationAction,
     ElicitationContentValue, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
-    EmbeddedResourceResource, SessionId, SessionInfoUpdate, SessionNotification, SessionUpdate,
-    StopReason, ToolCallId,
+    EmbeddedResourceResource, EnumOption, SessionId, SessionInfoUpdate, SessionNotification,
+    SessionUpdate, StopReason, StringPropertySchema, ToolCallId,
 };
 use agent_client_protocol::schema::v1::{CreateElicitationRequest, SessionConfigOption};
 use agent_client_protocol::{Client, ConnectionTo};
@@ -1006,6 +1006,9 @@ fn spawn_question(
         let selection = if elicitation.load(Ordering::SeqCst) {
             ask_via_elicitation(&cx, &session_id, &question).await
         } else {
+            // Without form support the options cannot be picked, so show them
+            // in the transcript and make clear the suggestion was used.
+            announce_question(&cx, &session_id, &question);
             QuestionSelection::Suggested
         };
 
@@ -1022,33 +1025,96 @@ fn spawn_question(
     });
 }
 
+/// Form field holding the chosen option id (single-select, `oneOf`).
+const CHOICE_FIELD: &str = "choice";
+/// Form field holding a typed answer, present only when custom answers are allowed.
+const CUSTOM_FIELD: &str = "custom";
+
+/// Builds the elicitation form for a question: a single-select of the options,
+/// plus an optional free-text field. The suggested option is pre-selected.
+fn question_form(question: &InteractiveQuestionPayload) -> ElicitationSchema {
+    let mut schema = ElicitationSchema::new();
+
+    if !question.options.is_empty() {
+        let suggested_id = question
+            .options
+            .iter()
+            .find(|option| {
+                option.id == question.suggested_answer || option.label == question.suggested_answer
+            })
+            .map(|option| option.id.clone());
+        let choices: Vec<EnumOption> = question
+            .options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| EnumOption::new(option.id.clone(), question.option_label(index)))
+            .collect();
+        let choice = StringPropertySchema::new()
+            .title(Some("Choose an option".to_string()))
+            .one_of(Some(choices))
+            .default_value(suggested_id);
+        schema = schema.property(CHOICE_FIELD, choice, false);
+    }
+
+    if question.allow_custom {
+        let custom = StringPropertySchema::new()
+            .title(Some("Or type your own answer".to_string()))
+            .description(Some(format!(
+                "Leave empty to use the selected option. Suggested: {}",
+                question.suggested_answer
+            )));
+        schema = schema.property(CUSTOM_FIELD, custom, false);
+    }
+
+    schema
+}
+
+/// Maps the submitted form to a selection. A typed answer wins over the
+/// chosen option; an empty form falls back to the suggested answer.
+fn selection_from_answer(
+    content: Option<std::collections::BTreeMap<String, ElicitationContentValue>>,
+    question: &InteractiveQuestionPayload,
+) -> QuestionSelection {
+    let content = content.unwrap_or_default();
+
+    if let Some(ElicitationContentValue::String(text)) = content.get(CUSTOM_FIELD) {
+        let text = text.trim();
+        if !text.is_empty() {
+            return QuestionSelection::Custom {
+                text: text.to_string(),
+            };
+        }
+    }
+
+    if let Some(ElicitationContentValue::String(option_id)) = content.get(CHOICE_FIELD)
+        && question
+            .options
+            .iter()
+            .any(|option| &option.id == option_id)
+    {
+        return QuestionSelection::Option {
+            option_id: option_id.clone(),
+        };
+    }
+
+    QuestionSelection::Suggested
+}
+
 async fn ask_via_elicitation(
     cx: &ConnectionTo<Client>,
     session_id: &SessionId,
     question: &InteractiveQuestionPayload,
 ) -> QuestionSelection {
-    let schema = ElicitationSchema::new()
-        .title(Some(question.prompt.clone()))
-        .string("answer", true);
     let scope = ElicitationSessionScope::new(session_id.clone())
         .tool_call_id(Some(ToolCallId::new(question.call_id.clone())));
     let request = CreateElicitationRequest::new(
-        ElicitationFormMode::new(scope, schema),
+        ElicitationFormMode::new(scope, question_form(question)),
         question.prompt.clone(),
     );
 
     match cx.send_request(request).block_task().await {
         Ok(response) => match response.action {
-            ElicitationAction::Accept(action) => action
-                .content
-                .and_then(|content| content.get("answer").cloned())
-                .map(|value| match value {
-                    ElicitationContentValue::String(text) if !text.trim().is_empty() => {
-                        QuestionSelection::Custom { text }
-                    }
-                    _ => QuestionSelection::Suggested,
-                })
-                .unwrap_or(QuestionSelection::Suggested),
+            ElicitationAction::Accept(action) => selection_from_answer(action.content, question),
             _ => QuestionSelection::Suggested,
         },
         Err(error) => {
@@ -1058,9 +1124,117 @@ async fn ask_via_elicitation(
     }
 }
 
+/// Shows a question and its options as agent text, for clients without form support.
+fn announce_question(
+    cx: &ConnectionTo<Client>,
+    session_id: &SessionId,
+    question: &InteractiveQuestionPayload,
+) {
+    let options: String = question
+        .options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| format!("\n- `{}`: {}", option.id, question.option_label(index)))
+        .collect();
+    let text = format!(
+        "\n**{}**\n{options}\n\nThis client has no question form, so the suggested answer was used: {}\n",
+        question.prompt, question.suggested_answer
+    );
+    send(cx, session_id, translate::text_chunk(text));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::schema::v1::ElicitationPropertySchema;
+    use nca_common::event::QuestionOption;
+
+    fn sample_question(allow_custom: bool) -> InteractiveQuestionPayload {
+        InteractiveQuestionPayload {
+            question_id: "q-1".into(),
+            call_id: "c-1".into(),
+            prompt: "Pick a stack".into(),
+            options: vec![
+                QuestionOption {
+                    id: "vite".into(),
+                    label: "Vanilla Vite".into(),
+                },
+                QuestionOption {
+                    id: "r3f".into(),
+                    label: "React Three Fiber".into(),
+                },
+            ],
+            allow_custom,
+            suggested_answer: "r3f".into(),
+        }
+    }
+
+    #[test]
+    fn question_form_lists_options_and_preselects_suggestion() {
+        let schema = question_form(&sample_question(true));
+
+        let Some(ElicitationPropertySchema::String(choice)) = schema.properties.get(CHOICE_FIELD)
+        else {
+            panic!("choice field missing");
+        };
+        let one_of = choice.one_of.as_ref().expect("options");
+        assert_eq!(one_of.len(), 2);
+        assert_eq!(one_of[0].value, "vite");
+        assert_eq!(one_of[0].title, "Vanilla Vite");
+        assert_eq!(choice.default.as_deref(), Some("r3f"));
+        assert!(schema.properties.contains_key(CUSTOM_FIELD));
+        assert!(schema.title.is_none(), "prompt must not be duplicated");
+    }
+
+    #[test]
+    fn question_form_omits_custom_field_when_disallowed() {
+        let schema = question_form(&sample_question(false));
+        assert!(schema.properties.contains_key(CHOICE_FIELD));
+        assert!(!schema.properties.contains_key(CUSTOM_FIELD));
+    }
+
+    #[test]
+    fn selection_prefers_typed_answer_then_option_then_suggested() {
+        use std::collections::BTreeMap;
+        let question = sample_question(true);
+        let answer = |pairs: &[(&str, &str)]| -> Option<BTreeMap<String, ElicitationContentValue>> {
+            Some(
+                pairs
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.to_string(),
+                            ElicitationContentValue::String(v.to_string()),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+
+        assert_eq!(
+            selection_from_answer(
+                answer(&[("choice", "vite"), ("custom", "  svelte  ")]),
+                &question
+            ),
+            QuestionSelection::Custom {
+                text: "svelte".into()
+            }
+        );
+        assert_eq!(
+            selection_from_answer(answer(&[("choice", "vite"), ("custom", "  ")]), &question),
+            QuestionSelection::Option {
+                option_id: "vite".into()
+            }
+        );
+        assert_eq!(
+            selection_from_answer(answer(&[("choice", "nope")]), &question),
+            QuestionSelection::Suggested
+        );
+        assert_eq!(
+            selection_from_answer(None, &question),
+            QuestionSelection::Suggested
+        );
+    }
 
     #[tokio::test]
     async fn linked_files_are_inlined_with_their_relative_path() {

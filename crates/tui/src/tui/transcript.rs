@@ -219,7 +219,7 @@ pub fn transcript_lines_and_hits(
                             &mut hits,
                             Line::from(vec![
                                 Span::styled(
-                                    format!("  [{}] ({}) {} ", i + 1, o.id, o.label),
+                                    format!("  [{}] ({}) {} ", i + 1, o.id, q.option_label(i)),
                                     Style::default()
                                         .fg(theme::TEXT)
                                         .add_modifier(Modifier::UNDERLINED),
