@@ -52,10 +52,11 @@ impl ToolExecutor for AskQuestionTool {
         ToolDefinition {
             name: "ask_question".into(),
             description: "Ask the user a structured question with multiple choices, an optional \
-                custom text answer, and a suggested default (always provide `suggested_answer`). \
-                The UI shows options and the suggestion; the user can pick one, type custom text, \
-                or accept the suggestion (e.g. `/auto-answer`). Use this instead of long numbered \
-                lists in plain assistant text when you need a fast, reliable answer."
+                custom text answer, and a recommendation (always provide `suggested_answer`). \
+                Set `suggested_answer` to the option you recommend (its id or label): that option \
+                is shown with \"(recommend)\" and is pre-selected, so the user can just accept it \
+                (e.g. Enter or `/auto-answer`), pick another, or type custom text. Use this instead \
+                of long numbered lists in plain assistant text when you need a fast, reliable answer."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -82,7 +83,7 @@ impl ToolExecutor for AskQuestionTool {
                     },
                     "suggested_answer": {
                         "type": "string",
-                        "description": "Your best guess / recommendation; always set this so the user can accept quickly."
+                        "description": "Your recommended option, as an option id or label. That option is marked (recommend). Always set this so the user can accept quickly."
                     }
                 },
                 "required": ["prompt", "options", "suggested_answer"]

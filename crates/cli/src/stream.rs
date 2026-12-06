@@ -23,7 +23,7 @@ fn prompt_question_stdio(q: &InteractiveQuestionPayload) -> io::Result<QuestionS
     writeln!(err, "[question] {}", q.prompt)?;
     writeln!(err, "  [0] suggested: {}", q.suggested_answer)?;
     for (i, o) in q.options.iter().enumerate() {
-        writeln!(err, "  [{}] ({}) {}", i + 1, o.id, o.label)?;
+        writeln!(err, "  [{}] ({}) {}", i + 1, o.id, q.option_label(i))?;
     }
     if q.allow_custom {
         writeln!(err, "  [c] custom text")?;
@@ -407,7 +407,7 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
                     "    {} {} — {}",
                     format!("[{}]", i + 1).color(theme::TOOL_BG),
                     o.id.color(theme::TEXT_DIM),
-                    o.label.color(theme::TEXT)
+                    question.option_label(i).color(theme::TEXT)
                 );
             }
             if question.allow_custom {
