@@ -1,5 +1,6 @@
 mod approval_prompts;
 mod cli_index;
+mod render;
 mod stream;
 
 use crate::approval_prompts::InteractiveIpcApprovalHandler;
@@ -462,7 +463,7 @@ fn apply_provider_cli_override(config: &mut NcaConfig, raw: &str) -> anyhow::Res
 async fn try_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    let filter = if cli.verbose { "debug" } else { "info" };
+    let filter = if cli.verbose { "debug" } else { "warn" };
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
