@@ -23,6 +23,9 @@ pub struct SpawnResponse {
     pub workspace: String,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// Commit holding the child's worktree changes on `branch`, when it made any.
+    #[serde(default)]
+    pub commit: Option<String>,
 }
 
 pub struct SpawnSubagentTool {
@@ -219,6 +222,7 @@ mod tests {
             workspace: "/tmp/worktree".into(),
             branch: Some("nca/child-1".into()),
             worktree_path: Some("/tmp/worktree".into()),
+            commit: Some("abc123".into()),
         });
 
         let result = exec.await.expect("task join");
@@ -253,6 +257,7 @@ mod tests {
             workspace: "/tmp/worktree".into(),
             branch: None,
             worktree_path: None,
+            commit: None,
         });
 
         let result = exec.await.expect("task join");

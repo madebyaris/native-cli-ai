@@ -167,6 +167,7 @@ enum Command {
         #[arg(long, value_enum)]
         permission_mode: Option<CliPermissionMode>,
     },
+    /// Run one task in the foreground and exit (add --raw for direct completions).
     Run(Box<RunCommandArgs>),
     #[command(hide = true)]
     Serve {
@@ -184,6 +185,7 @@ enum Command {
         #[arg(long, hide = true)]
         session_id: Option<String>,
     },
+    /// Start a detached session in the background and return its id.
     Spawn {
         #[arg(long)]
         prompt: String,
@@ -196,6 +198,7 @@ enum Command {
         #[arg(long, value_enum)]
         permission_mode: Option<CliPermissionMode>,
     },
+    /// List saved sessions, filtered by status, age, or search text.
     Sessions {
         #[arg(long)]
         json: bool,
@@ -212,6 +215,7 @@ enum Command {
         #[arg(long, default_value = "20")]
         limit: usize,
     },
+    /// Resume a saved session.
     Resume {
         session_id: String,
         #[arg(long)]
@@ -227,6 +231,7 @@ enum Command {
         #[arg(long, value_enum)]
         permission_mode: Option<CliPermissionMode>,
     },
+    /// Print or follow a session's event log.
     Logs {
         session_id: String,
         #[arg(long)]
@@ -234,16 +239,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Attach to a running session over IPC.
     Attach {
         session_id: String,
         #[arg(long)]
         json: bool,
     },
+    /// Show a session's status and metadata.
     Status {
         session_id: String,
         #[arg(long)]
         json: bool,
     },
+    /// Mark a detached session as cancelled.
     Cancel {
         session_id: String,
         #[arg(long)]
@@ -257,16 +265,19 @@ enum Command {
         #[command(subcommand)]
         command: Option<SkillsCommand>,
     },
+    /// List configured MCP servers.
     Mcp {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect or add project memory notes.
     Memory {
         #[command(subcommand)]
         command: MemoryCommand,
         #[arg(long)]
         json: bool,
     },
+    /// Show configured models, or query a provider's live catalog.
     Models {
         #[arg(long)]
         json: bool,
@@ -303,7 +314,7 @@ enum Command {
         #[command(subcommand)]
         command: AutoresearchCmd,
     },
-    /// Build or show a cached CLI index under ~/.nca/workspaces/<id>/ (for agents and tooling).
+    /// Build or show a cached CLI index under the product home (for agents and tooling).
     Index {
         #[command(subcommand)]
         command: IndexCmd,
@@ -736,12 +747,18 @@ async fn try_main() -> anyhow::Result<()> {
         Some(Command::Mcp { json }) => {
             list_mcp_servers(&config, json)?;
         }
-        Some(Command::Memory { command, json }) => match command {
-            MemoryCommand::List => show_memory(&config, &workspace_root, json).await?,
-            MemoryCommand::Add { text, kind } => {
-                add_memory_note(&config, &workspace_root, &kind, &text, json).await?
+        Some(Command::Memory { command, json }) => {
+            // Inside a sub-agent worktree, memory belongs to the repository that owns it.
+            let state_root = std::env::current_dir()
+                .map(|cwd| nca_runtime::worktree::state_root_for_workspace(&cwd))
+                .unwrap_or_else(|_| workspace_root.clone());
+            match command {
+                MemoryCommand::List => show_memory(&config, &state_root, json).await?,
+                MemoryCommand::Add { text, kind } => {
+                    add_memory_note(&config, &state_root, &kind, &text, json).await?
+                }
             }
-        },
+        }
         Some(Command::Models {
             json,
             provider,
@@ -1032,7 +1049,8 @@ async fn run_one_shot(
                 runtime.workspace_root().to_path_buf(),
                 config.clone(),
                 runtime.messages().to_vec(),
-                None,
+                // Child progress (spawned, activity, finished) goes to the parent's stream.
+                runtime.event_tx(),
             )
         });
 
