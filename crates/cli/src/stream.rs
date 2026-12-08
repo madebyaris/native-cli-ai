@@ -222,16 +222,16 @@ pub fn spawn_event_fanout_task(
             event_id += 1;
             let envelope = EventEnvelope::new(event_id, event.clone());
 
-            if let Some(ref ipc) = ipc_handle_rebuilt {
-                let line = serde_json::to_string(&envelope).unwrap_or_default();
-                let _ = ipc.event_tx.send(line);
+            // Encode once; the same line goes to IPC and the log.
+            let line = serde_json::to_string(&envelope).ok();
+            if let (Some(ipc), Some(line)) = (ipc_handle_rebuilt.as_ref(), line.as_ref()) {
+                let _ = ipc.event_tx.send(line.clone());
             }
-
-            if let Some(file) = log_file.as_mut()
-                && let Ok(line) = serde_json::to_string(&envelope)
-            {
-                let _ = file.write_all(line.as_bytes()).await;
-                let _ = file.write_all(b"\n").await;
+            if let (Some(file), Some(line)) = (log_file.as_mut(), line.as_ref()) {
+                let mut record = String::with_capacity(line.len() + 1);
+                record.push_str(line);
+                record.push('\n');
+                let _ = file.write_all(record.as_bytes()).await;
             }
 
             if let Some(ref cb) = on_event {
@@ -377,8 +377,10 @@ fn tool_summary(input: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
-fn short_id(id: &str) -> &str {
-    &id[..id.len().min(8)]
+/// Session ids share a long prefix (`session-<time>-<pid>-<n>`); show the unique tail.
+fn short_id(id: &str) -> String {
+    let parts: Vec<&str> = id.rsplit('-').take(2).collect();
+    parts.into_iter().rev().collect::<Vec<_>>().join("-")
 }
 
 fn rule(width: usize) -> String {
@@ -554,7 +556,7 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
                 None => String::new(),
             };
             let usage = format!(
-                "{} in · {} out{cache} · {}",
+                "session {} in · {} out{cache} · {}",
                 fmt_count(input),
                 fmt_count(output),
                 format_cost_usd(stats.estimated_cost_usd(), input + output)
@@ -583,7 +585,7 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
             println!(
                 "  {} sub-agent {} — {}",
                 "⚡".color(theme::TOOL_BG).bold(),
-                short_id(child_session_id).color(theme::TEXT_DIM),
+                short_id(child_session_id).as_str().color(theme::TEXT_DIM),
                 one_line(task, 100).color(theme::TEXT_DIM)
             );
         }
@@ -595,7 +597,7 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
             println!(
                 "  {} {} · {} · {}",
                 "↳".color(theme::TOOL_BG),
-                short_id(child_session_id).color(theme::TEXT_DIM),
+                short_id(child_session_id).as_str().color(theme::TEXT_DIM),
                 phase.color(theme::TEXT_DIM),
                 detail.color(theme::TEXT_DIM)
             );
@@ -608,7 +610,7 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
             println!(
                 "  {} sub-agent {} {}",
                 "✓".color(theme::SUCCESS),
-                short_id(child_session_id).color(theme::TEXT_DIM),
+                short_id(child_session_id).as_str().color(theme::TEXT_DIM),
                 status.color(theme::TEXT_DIM)
             );
         }
@@ -684,5 +686,16 @@ mod tests {
             },
         };
         render_human_event(&ev);
+    }
+}
+
+#[cfg(test)]
+mod short_id_tests {
+    use super::short_id;
+
+    #[test]
+    fn short_id_keeps_the_unique_tail_of_a_session_id() {
+        assert_eq!(short_id("session-1796713860902308-99622-4"), "99622-4");
+        assert_eq!(short_id("abc"), "abc");
     }
 }

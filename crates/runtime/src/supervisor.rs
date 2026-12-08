@@ -714,7 +714,16 @@ impl Supervisor {
     }
 
     pub async fn save(&self) -> Result<(), String> {
-        let session = self.current_session_state(Utc::now());
+        let mut session = self.current_session_state(Utc::now());
+        // Children record themselves on this session's file while it runs. Saving our
+        // in-memory list would drop them, so keep whatever is already on disk too.
+        if let Ok(existing) = self.session_store.load(&self.session_id).await {
+            for child in existing.meta.child_session_ids {
+                if !session.meta.child_session_ids.contains(&child) {
+                    session.meta.child_session_ids.push(child);
+                }
+            }
+        }
         self.session_store
             .save(&session)
             .await
@@ -995,7 +1004,27 @@ impl Supervisor {
     }
 
     fn refresh_session_summary(&mut self) {
-        self.set_session_summary(Some(self.compact_summary()));
+        self.set_session_summary(Some(self.display_summary()));
+    }
+
+    /// Short plain-text summary for listings and memory notes: the latest assistant reply.
+    pub fn display_summary(&self) -> String {
+        let latest = self
+            .agent
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == nca_common::message::Role::Assistant)
+            .map(|m| m.content.event_preview())
+            .unwrap_or_default();
+        let flat = latest.split_whitespace().collect::<Vec<_>>().join(" ");
+        if flat.chars().count() <= 300 {
+            flat
+        } else {
+            let mut cut: String = flat.chars().take(299).collect();
+            cut.push('…');
+            cut
+        }
     }
 
     async fn run_session_hook(&self, event: HookEventKind, payload: serde_json::Value) {
@@ -1104,16 +1133,16 @@ pub fn spawn_event_fanout(
                 let _ = ptx.send(fwd).await;
             }
             let envelope = EventEnvelope::new(event_id, event);
-            if let Some(ref tx) = event_tx {
-                let line = serde_json::to_string(&envelope).unwrap_or_default();
-                let _ = tx.send(line);
+            // Encode once; the same line goes to IPC and the log.
+            let line = serde_json::to_string(&envelope).ok();
+            if let (Some(tx), Some(line)) = (event_tx.as_ref(), line.as_ref()) {
+                let _ = tx.send(line.clone());
             }
-
-            if let Some(file) = log_file.as_mut()
-                && let Ok(line) = serde_json::to_string(&envelope)
-            {
-                let _ = file.write_all(line.as_bytes()).await;
-                let _ = file.write_all(b"\n").await;
+            if let (Some(file), Some(line)) = (log_file.as_mut(), line.as_ref()) {
+                let mut record = String::with_capacity(line.len() + 1);
+                record.push_str(line);
+                record.push('\n');
+                let _ = file.write_all(record.as_bytes()).await;
             }
 
             if let Some(ref cb) = on_event {
@@ -1422,6 +1451,7 @@ pub fn spawn_subagent_consumer(
                         workspace: workspace_root.display().to_string(),
                         branch: None,
                         worktree_path: None,
+                        commit: None,
                     };
                     let _ = req.reply.send(response);
                     continue;
@@ -1496,6 +1526,7 @@ pub fn spawn_subagent_consumer(
                             workspace: res.workspace,
                             branch: res.branch,
                             worktree_path: res.worktree_path,
+                            commit: res.commit,
                         };
                         let _ = req.reply.send(response);
                     }
@@ -1527,6 +1558,7 @@ pub fn spawn_subagent_consumer(
                             workspace: workspace_root.display().to_string(),
                             branch: None,
                             worktree_path: None,
+                            commit: None,
                         };
                         let _ = req.reply.send(response);
                     }
@@ -1606,6 +1638,8 @@ pub struct ChildSessionResult {
     pub workspace: String,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// Commit made on the child's branch from its worktree changes, if any.
+    pub commit: Option<String>,
 }
 
 fn build_subagent_context_prompt(
@@ -1746,6 +1780,39 @@ pub async fn spawn_child_session(
     let branch = sup.branch.clone();
     let wt_path = sup.worktree_path.clone().map(|p| p.display().to_string());
 
+    // Checkpoint the child's work on its own branch, so the output is reachable from git
+    // instead of living only as uncommitted files in a worktree.
+    let commit = match sup.worktree_path.clone() {
+        Some(path) => {
+            let message = format!(
+                "subagent {child_id}: {}",
+                cfg.task
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(60)
+                    .collect::<String>()
+            );
+            match tokio::task::spawn_blocking(move || {
+                crate::worktree::commit_worktree_changes(&path, &message)
+            })
+            .await
+            {
+                Ok(Ok(commit)) => commit,
+                Ok(Err(error)) => {
+                    tracing::warn!("sub-agent {child_id}: could not commit its changes: {error}");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!("sub-agent {child_id}: commit task failed: {error}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
     Ok(ChildSessionResult {
         child_session_id: child_id,
         status,
@@ -1753,6 +1820,7 @@ pub async fn spawn_child_session(
         workspace: sup.workspace_root.display().to_string(),
         branch,
         worktree_path: wt_path,
+        commit,
     })
 }
 
@@ -2193,5 +2261,63 @@ mod state_root_tests {
         .await
         .expect("create supervisor");
         assert_eq!(sup.state_root, root);
+    }
+
+    #[tokio::test]
+    async fn save_keeps_child_sessions_recorded_on_disk() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().canonicalize().expect("canonical root");
+        let sup = Supervisor::create(SupervisorConfig {
+            config: offline_config(),
+            workspace_root: root.clone(),
+            state_root: None,
+            safe_mode: false,
+            interactive_approvals: false,
+            session_id: Some("parent-keeps-children".into()),
+            approval_handler: None,
+            orchestration_context: None,
+            enable_ipc: false,
+        })
+        .await
+        .expect("create parent");
+
+        // A child appends itself to the parent's file while the parent is still running.
+        let store = SessionStore::new(resolve_sessions_dir(&sup.config, &sup.state_root));
+        let mut on_disk = store
+            .load("parent-keeps-children")
+            .await
+            .expect("parent on disk");
+        on_disk.meta.child_session_ids.push("child-9".into());
+        store.save(&on_disk).await.expect("child append");
+
+        // The parent's own save must not drop that child.
+        sup.save().await.expect("parent save");
+        let after = store.load("parent-keeps-children").await.expect("reload");
+        assert_eq!(after.meta.child_session_ids, vec!["child-9".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn display_summary_is_plain_text_without_role_markers() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().canonicalize().expect("canonical root");
+        let mut sup = Supervisor::create(SupervisorConfig {
+            config: offline_config(),
+            workspace_root: root,
+            state_root: None,
+            safe_mode: false,
+            interactive_approvals: false,
+            session_id: None,
+            approval_handler: None,
+            orchestration_context: None,
+            enable_ipc: false,
+        })
+        .await
+        .expect("create");
+        sup.agent_mut()
+            .messages
+            .push(nca_common::message::Message::assistant(
+                "Done.  All\n\ntests pass.",
+            ));
+        assert_eq!(sup.display_summary(), "Done. All tests pass.");
     }
 }

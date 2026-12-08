@@ -76,6 +76,10 @@ impl ToolExecutor for ReadFileTool {
         // Verify the path stays inside the workspace
         let canonical = match full_path.canonicalize() {
             Ok(canonical) if canonical.starts_with(&workspace_root) => canonical,
+            // Compare against the same (uncanonicalised) root `full_path` was built from.
+            Err(_) if lexically_within(&full_path, &self.workspace_root) => {
+                return failure(call, format!("File not found: {path}"));
+            }
             _ => return failure(call, "Path is outside the workspace"),
         };
 
@@ -205,6 +209,23 @@ fn read_window(
 fn count_lines(content: &str) -> usize {
     let newlines = content.bytes().filter(|&byte| byte == b'\n').count();
     newlines + usize::from(!content.is_empty() && !content.ends_with('\n'))
+}
+
+/// True when `path` stays inside `root` after resolving `.` and `..` lexically. Used to tell a
+/// missing file inside the workspace apart from a path that escapes it.
+fn lexically_within(path: &std::path::Path, root: &std::path::Path) -> bool {
+    use std::path::{Component, PathBuf};
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized.starts_with(root)
 }
 
 #[cfg(test)]
@@ -444,6 +465,16 @@ mod tests {
             assert!(result.success, "{result:?}");
             assert!(result.output.ends_with("\ntwo\n"), "{result:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn missing_file_inside_the_workspace_is_not_reported_as_outside() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let result = read(&dir, serde_json::json!({ "path": "nonexistent.txt" })).await;
+
+        assert!(!result.success);
+        assert_eq!(result.error.unwrap(), "File not found: nonexistent.txt");
     }
 
     #[tokio::test]

@@ -330,3 +330,121 @@ impl std::fmt::Display for ChangeType {
         }
     }
 }
+
+/// Stage and commit everything a sub-agent changed in its worktree, on the worktree's branch.
+///
+/// `.nca/` (worktrees and runtime state) is never committed. Returns the new commit id, or
+/// `None` when the worktree has no changes. Hooks are skipped: this is an automatic
+/// checkpoint of agent output, not a user commit.
+pub fn commit_worktree_changes(worktree: &Path, message: &str) -> Result<Option<String>, String> {
+    const PATHSPEC: [&str; 3] = [".", ":(exclude).nca", ":(exclude).nca/**"];
+    let git = |args: &[&str]| -> Result<std::process::Output, String> {
+        Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run git: {e}"))
+    };
+    let checked = |output: std::process::Output| -> Result<std::process::Output, String> {
+        if output.status.success() {
+            Ok(output)
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        }
+    };
+
+    let mut status_args = vec!["status", "--porcelain", "--"];
+    status_args.extend(PATHSPEC);
+    let status = checked(git(&status_args)?)?;
+    if status.stdout.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+
+    let mut add_args = vec!["add", "-A", "--"];
+    add_args.extend(PATHSPEC);
+    checked(git(&add_args)?)?;
+    checked(git(&["commit", "--no-verify", "-q", "-m", message])?)?;
+    let head = checked(git(&["rev-parse", "HEAD"])?)?;
+    Ok(Some(
+        String::from_utf8_lossy(&head.stdout).trim().to_string(),
+    ))
+}
+
+/// The workspace that owns shared state (project memory, sessions) for `path`.
+///
+/// A sub-agent worktree lives at `<repo>/.nca/worktrees/<id>`; its state belongs to `<repo>`.
+/// Any other path is its own state root.
+pub fn state_root_for_workspace(path: &Path) -> PathBuf {
+    let components: Vec<_> = path.components().collect();
+    for (index, window) in components.windows(3).enumerate() {
+        let is_worktree_dir =
+            window[0].as_os_str() == ".nca" && window[1].as_os_str() == "worktrees";
+        if is_worktree_dir {
+            return components[..index].iter().collect();
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod coordination_tests {
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn worktree_changes_are_committed_on_the_worktree_branch_but_not_nca_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        git_in(repo, &["init", "-q"]);
+        git_in(repo, &["config", "user.email", "t@t"]);
+        git_in(repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("README.md"), "base\n").expect("write");
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "init"]);
+
+        std::fs::write(repo.join("chapter.md"), "# Chapter\n").expect("write chapter");
+        std::fs::create_dir_all(repo.join(".nca/state")).expect("mkdir");
+        std::fs::write(repo.join(".nca/state/x.json"), "{}").expect("write state");
+
+        let commit = commit_worktree_changes(repo, "subagent test").expect("commit");
+        let commit = commit.expect("a commit for the change");
+        assert_eq!(commit.len(), 40, "full sha expected: {commit}");
+
+        let show = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["show", "--name-only", "--format=", "HEAD"])
+            .output()
+            .expect("show");
+        let files = String::from_utf8_lossy(&show.stdout).to_string();
+        assert!(files.contains("chapter.md"), "{files}");
+        assert!(!files.contains(".nca"), "{files}");
+
+        assert_eq!(
+            commit_worktree_changes(repo, "again").expect("second"),
+            None
+        );
+    }
+
+    #[test]
+    fn worktree_paths_map_to_their_repository_state_root() {
+        let repo = PathBuf::from("/work/book");
+        let child = repo.join(".nca/worktrees/session-1-2-3");
+        assert_eq!(state_root_for_workspace(&child), repo);
+        assert_eq!(state_root_for_workspace(&repo), repo);
+        assert_eq!(
+            state_root_for_workspace(Path::new("/elsewhere/project")),
+            PathBuf::from("/elsewhere/project")
+        );
+    }
+}

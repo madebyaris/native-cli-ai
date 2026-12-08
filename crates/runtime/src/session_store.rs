@@ -35,9 +35,13 @@ impl SessionStore {
 
     pub async fn load(&self, session_id: &str) -> Result<SessionState, SessionStoreError> {
         let path = self.sessions_dir.join(format!("{session_id}.json"));
-        let json = tokio::fs::read_to_string(&path)
-            .await
-            .map_err(|e| SessionStoreError::Io(e.to_string()))?;
+        let json = tokio::fs::read_to_string(&path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SessionStoreError::NotFound(session_id.to_string())
+            } else {
+                SessionStoreError::Io(e.to_string())
+            }
+        })?;
 
         serde_json::from_str(&json).map_err(|e| SessionStoreError::Deserialize(e.to_string()))
     }
@@ -97,10 +101,26 @@ impl SessionStore {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionStoreError {
+    #[error("session '{0}' not found; run `nca sessions` to list saved sessions")]
+    NotFound(String),
     #[error("IO error: {0}")]
     Io(String),
     #[error("Serialization error: {0}")]
     Serialize(String),
     #[error("Deserialization error: {0}")]
     Deserialize(String),
+}
+
+#[cfg(test)]
+mod not_found_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_session_reports_not_found_with_a_next_step() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SessionStore::new(dir.path());
+        let error = store.load("nope-1").await.expect_err("missing session");
+        assert!(matches!(error, SessionStoreError::NotFound(ref id) if id == "nope-1"));
+        assert!(error.to_string().contains("nca sessions"), "{error}");
+    }
 }

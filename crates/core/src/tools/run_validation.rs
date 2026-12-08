@@ -17,7 +17,11 @@ impl ToolExecutor for RunValidationTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "run_validation".into(),
-            description: "Run a safe build, test, or lint command inside the workspace".into(),
+            description: format!(
+                "Run a safe build, test, or lint command inside the workspace. Allowed commands \
+                 start with one of: {}. For any other command use execute_bash.",
+                ALLOWED_VALIDATION_PREFIXES.join(", ")
+            ),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -40,7 +44,10 @@ impl ToolExecutor for RunValidationTool {
                 call_id: call.id.clone(),
                 success: false,
                 output: String::new(),
-                error: Some("command is not an allowed validation command".into()),
+                error: Some(format!(
+                    "command is not an allowed validation command; allowed commands start with one of: {}. Use execute_bash for other commands.",
+                    ALLOWED_VALIDATION_PREFIXES.join(", ")
+                )),
             };
         }
 
@@ -106,26 +113,48 @@ impl ToolExecutor for RunValidationTool {
     }
 }
 
-fn is_safe_validation_command(command: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "cargo build",
-        "cargo test",
-        "cargo check",
-        "cargo clippy",
-        "cargo fmt --check",
-        "npm run build",
-        "npm run test",
-        "npm run lint",
-        "pnpm build",
-        "pnpm test",
-        "pnpm lint",
-        "yarn build",
-        "yarn test",
-        "yarn lint",
-        "next build",
-        "pytest",
-        "go test",
-    ];
+/// Command prefixes `run_validation` accepts. Shown to the model in the tool description and
+/// in the error for a refused command, so it can pick one instead of guessing.
+pub const ALLOWED_VALIDATION_PREFIXES: &[&str] = &[
+    "cargo build",
+    "cargo test",
+    "cargo check",
+    "cargo clippy",
+    "cargo fmt --check",
+    "npm run build",
+    "npm run test",
+    "npm run lint",
+    "pnpm build",
+    "pnpm test",
+    "pnpm lint",
+    "yarn build",
+    "yarn test",
+    "yarn lint",
+    "next build",
+    "pytest",
+    "python -m pytest",
+    "python3 -m pytest",
+    "python -m unittest",
+    "python3 -m unittest",
+    "go test",
+];
 
-    PREFIXES.iter().any(|prefix| command.starts_with(prefix))
+fn is_safe_validation_command(command: &str) -> bool {
+    ALLOWED_VALIDATION_PREFIXES
+        .iter()
+        .any(|prefix| command.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod allowlist_tests {
+    use super::*;
+
+    #[test]
+    fn python_test_runners_are_allowed_and_arbitrary_commands_are_not() {
+        assert!(is_safe_validation_command("python3 -m unittest -v"));
+        assert!(is_safe_validation_command("python -m pytest -q"));
+        assert!(is_safe_validation_command("cargo test -p nca-core"));
+        assert!(!is_safe_validation_command("rm -rf ."));
+        assert!(!is_safe_validation_command("python3 -c 'print(1)'"));
+    }
 }
