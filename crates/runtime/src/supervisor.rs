@@ -46,6 +46,8 @@ type EventFanoutCallback = Box<dyn Fn(&EventEnvelope) + Send>;
 pub struct Supervisor {
     pub session_id: String,
     pub workspace_root: PathBuf,
+    /// Root for project memory and the session store (see `SupervisorConfig::state_root`).
+    pub state_root: PathBuf,
     pub model: String,
     pub created_at: chrono::DateTime<Utc>,
     status: SessionStatus,
@@ -80,6 +82,10 @@ pub struct Supervisor {
 pub struct SupervisorConfig {
     pub config: NcaConfig,
     pub workspace_root: PathBuf,
+    /// Root that owns shared state: project memory and the session store. Defaults to
+    /// `workspace_root`. A sub-agent running in its own worktree sets this to the parent's
+    /// workspace, so it sees the same project memory and is listed with the same sessions.
+    pub state_root: Option<PathBuf>,
     pub safe_mode: bool,
     pub interactive_approvals: bool,
     pub session_id: Option<String>,
@@ -228,7 +234,11 @@ impl Supervisor {
             recent_skills,
         )));
         let session_id = cfg.session_id.unwrap_or_else(generate_session_id);
-        let session_store = SessionStore::new(resolve_sessions_dir(&config, &workspace_root));
+        let state_root = match cfg.state_root {
+            Some(root) => root.canonicalize().unwrap_or(root),
+            None => workspace_root.clone(),
+        };
+        let session_store = SessionStore::new(resolve_sessions_dir(&config, &state_root));
 
         let (ipc_handle, socket_path) = if cfg.enable_ipc {
             let ipc_server = IpcServer::new(&session_id);
@@ -277,6 +287,7 @@ impl Supervisor {
         let mut sup = Self {
             session_id,
             workspace_root,
+            state_root,
             model: config.model.default_model.clone(),
             created_at,
             status: SessionStatus::Running,
@@ -366,6 +377,7 @@ impl Supervisor {
             SupervisorConfig {
                 config: config.clone(),
                 workspace_root: workspace_root.to_path_buf(),
+                state_root: None,
                 safe_mode,
                 interactive_approvals,
                 session_id: Some(session_id.into()),
@@ -803,7 +815,7 @@ impl Supervisor {
     }
 
     pub fn memory_store_path(&self) -> PathBuf {
-        resolve_memory_path(&self.config, &self.workspace_root)
+        resolve_memory_path(&self.config, &self.state_root)
     }
 
     /// Reset for a fresh session: new ID, rebuild system prompt, clear lineage and cost.
@@ -821,7 +833,7 @@ impl Supervisor {
         self.created_at = Utc::now();
         self.last_summary_at_tokens = 0;
         self.session_store =
-            SessionStore::new(resolve_sessions_dir(&self.config, &self.workspace_root));
+            SessionStore::new(resolve_sessions_dir(&self.config, &self.state_root));
         self.refresh_system_prompt();
     }
 
@@ -1640,38 +1652,18 @@ pub async fn spawn_child_session(
     let mut child_config = cfg.config.clone();
     child_config.permissions.mode = nca_common::config::PermissionMode::BypassPermissions;
 
-    let mut sup = Supervisor::create(SupervisorConfig {
-        config: child_config,
-        workspace_root: cfg.workspace_root.clone(),
-        safe_mode: false,
-        interactive_approvals: false,
-        session_id: None,
-        approval_handler: Some(Arc::new(AutoDenyHandler) as Arc<dyn ApprovalHandler>),
-        orchestration_context: None,
-        enable_ipc: true,
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let child_id = sup.session_id.clone();
-
-    sup.set_parent(
-        cfg.parent_session_id.clone(),
-        Some(cfg.parent_summary.clone()),
-        Some(cfg.task.clone()),
-    );
-
+    // Pick the child id and its worktree before building the supervisor: the tool registry,
+    // the PTY, and MCP tools all bind to the workspace root at construction time.
+    let child_id = generate_session_id();
+    let mut worktree: Option<crate::worktree::WorktreeInfo> = None;
+    let mut tools_root = cfg.workspace_root.clone();
     if cfg.use_worktree {
         let wt_mgr = crate::worktree::WorktreeManager::new(&cfg.workspace_root);
         if wt_mgr.is_git_repo() {
             match wt_mgr.create_worktree(&child_id) {
                 Ok(info) => {
-                    sup.set_worktree_info(
-                        info.worktree_path.clone(),
-                        info.branch_name.clone(),
-                        info.base_branch.clone(),
-                    );
-                    sup.workspace_root = info.worktree_path;
+                    tools_root = info.worktree_path.clone();
+                    worktree = Some(info);
                 }
                 Err(e) => {
                     tracing::warn!("Failed to create worktree for child session: {e}");
@@ -1679,6 +1671,34 @@ pub async fn spawn_child_session(
             }
         }
     }
+
+    let mut sup = Supervisor::create(SupervisorConfig {
+        config: child_config,
+        workspace_root: tools_root,
+        state_root: Some(cfg.workspace_root.clone()),
+        safe_mode: false,
+        interactive_approvals: false,
+        session_id: Some(child_id.clone()),
+        approval_handler: Some(Arc::new(AutoDenyHandler) as Arc<dyn ApprovalHandler>),
+        orchestration_context: None,
+        enable_ipc: true,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Some(info) = worktree {
+        sup.set_worktree_info(
+            info.worktree_path.clone(),
+            info.branch_name.clone(),
+            info.base_branch.clone(),
+        );
+    }
+
+    sup.set_parent(
+        cfg.parent_session_id.clone(),
+        Some(cfg.parent_summary.clone()),
+        Some(cfg.task.clone()),
+    );
 
     if let Some(ref tx) = event_tx {
         let _ = tx
@@ -2106,5 +2126,72 @@ mod tests {
 
         assert!(!prompt.contains("## Recommended Skills"));
         assert!(!prompt.contains("invoke_skill before starting"));
+    }
+}
+
+#[cfg(test)]
+mod state_root_tests {
+    use super::*;
+
+    /// Default config with a placeholder key, so provider construction succeeds offline.
+    fn offline_config() -> NcaConfig {
+        let mut config = NcaConfig::default();
+        config.provider.minimax.api_key = Some("test-key".into());
+        config
+    }
+
+    #[tokio::test]
+    async fn worktree_child_uses_its_worktree_for_tools_and_the_parent_for_state() {
+        let parent = tempfile::tempdir().expect("parent dir");
+        let worktree = tempfile::tempdir().expect("worktree dir");
+        let parent_root = parent.path().canonicalize().expect("canonical parent");
+        let worktree_root = worktree.path().canonicalize().expect("canonical worktree");
+
+        let sup = Supervisor::create(SupervisorConfig {
+            config: offline_config(),
+            workspace_root: worktree_root.clone(),
+            state_root: Some(parent_root.clone()),
+            safe_mode: false,
+            interactive_approvals: false,
+            session_id: Some("child-test".into()),
+            approval_handler: None,
+            orchestration_context: None,
+            enable_ipc: false,
+        })
+        .await
+        .expect("create child supervisor");
+
+        // Tools, PTY, and file paths are rooted in the worktree...
+        assert_eq!(sup.workspace_root, worktree_root);
+        // ...while project memory and the session store belong to the parent workspace.
+        assert_eq!(sup.state_root, parent_root);
+        assert_eq!(
+            sup.memory_store_path(),
+            resolve_memory_path(&sup.config, &parent_root)
+        );
+        assert_ne!(
+            sup.memory_store_path(),
+            resolve_memory_path(&sup.config, &worktree_root)
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_without_state_root_keeps_state_in_its_workspace() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().canonicalize().expect("canonical root");
+        let sup = Supervisor::create(SupervisorConfig {
+            config: offline_config(),
+            workspace_root: root.clone(),
+            state_root: None,
+            safe_mode: false,
+            interactive_approvals: false,
+            session_id: None,
+            approval_handler: None,
+            orchestration_context: None,
+            enable_ipc: false,
+        })
+        .await
+        .expect("create supervisor");
+        assert_eq!(sup.state_root, root);
     }
 }
