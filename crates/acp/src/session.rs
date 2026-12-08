@@ -254,6 +254,7 @@ impl SessionSlot {
         let sup = Supervisor::create(SupervisorConfig {
             config,
             workspace_root: self.cwd.clone(),
+            state_root: None,
             safe_mode: self.safe,
             interactive_approvals: true,
             session_id: Some(self.id.clone()),

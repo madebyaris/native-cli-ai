@@ -255,6 +255,7 @@ pub async fn build_session_runtime(
     let mut supervisor = Supervisor::create(SupervisorConfig {
         config: config.clone(),
         workspace_root: workspace_root.to_path_buf(),
+        state_root: None,
         safe_mode,
         interactive_approvals,
         session_id,

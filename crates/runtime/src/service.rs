@@ -93,6 +93,7 @@ async fn run_service_session_with_startup(
             Supervisor::create(SupervisorConfig {
                 config: request.config.clone(),
                 workspace_root: request.workspace_root.clone(),
+                state_root: None,
                 safe_mode: request.safe_mode,
                 interactive_approvals: true,
                 session_id: session_id.clone(),
