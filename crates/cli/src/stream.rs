@@ -2,15 +2,18 @@
 //!
 //! This module provides streaming event rendering with Claude Code-inspired styling.
 
+use crate::render::markdown;
 use colored::Colorize;
-use nca_common::event::{AgentEvent, EventEnvelope, InteractiveQuestionPayload, QuestionSelection};
+use nca_common::event::{
+    AgentEvent, EndReason, EventEnvelope, InteractiveQuestionPayload, QuestionSelection,
+};
 use nca_core::cost::{cache_hit_percent, format_cost_usd};
 use nca_runtime::ipc::IpcHandle;
 use nca_runtime::supervisor;
 use nca_tui::ipc_pending::{ApprovalPendingMap, QuestionPendingMap};
 use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::oneshot;
 
@@ -84,6 +87,8 @@ struct StreamStats {
     output_tokens: Arc<AtomicU64>,
     /// `f64` bits, so sub-cent estimates keep their value.
     estimated_cost: Arc<AtomicU64>,
+    /// True while a transient "writing…" line is on screen.
+    status_visible: Arc<AtomicBool>,
     #[allow(dead_code)]
     start_time: Instant,
 }
@@ -95,6 +100,7 @@ impl StreamStats {
             cached_input_tokens: Arc::new(AtomicU64::new(0)),
             output_tokens: Arc::new(AtomicU64::new(0)),
             estimated_cost: Arc::new(AtomicU64::new(0f64.to_bits())),
+            status_visible: Arc::new(AtomicBool::new(false)),
             start_time: Instant::now(),
         }
     }
@@ -112,8 +118,9 @@ impl StreamStats {
         self.cached_input_tokens.load(Ordering::Relaxed)
     }
 
-    fn record_output_token(&self) {
-        self.output_tokens.fetch_add(1, Ordering::Relaxed);
+    /// Counts one streamed token and returns the new total.
+    fn record_output_token(&self) -> u64 {
+        self.output_tokens.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     fn input_tokens(&self) -> u64 {
@@ -301,134 +308,194 @@ mod theme {
     };
 }
 
-/// Render a single event with Claude Code-like styling
+/// Current terminal width, clamped so long replies stay readable.
+fn text_width() -> usize {
+    // A pty without a window size reports 0 columns; treat that as unknown.
+    let cols = crossterm::terminal::size()
+        .map(|(cols, _)| usize::from(cols))
+        .ok()
+        .filter(|cols| *cols > 0)
+        .unwrap_or(100);
+    cols.clamp(40, 110)
+}
+
+fn stdout_is_tty() -> bool {
+    io::stdout().is_terminal()
+}
+
+/// Colors and styles only when writing to a terminal that has not opted out via `NO_COLOR`.
+fn stdout_is_colored() -> bool {
+    stdout_is_tty() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// Remove the transient "writing…" line before printing anything else.
+fn clear_status(stats: &StreamStats) {
+    if stats.status_visible.swap(false, Ordering::Relaxed) && stdout_is_tty() {
+        print!("\r{}", theme::CLEAR_LINE);
+        let _ = io::stdout().flush();
+    }
+}
+
+/// `1234567` -> `1,234,567`.
+fn fmt_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Collapse whitespace and cut to `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// The most useful single argument of a tool call, for the call line.
+fn tool_summary(input: &serde_json::Value) -> String {
+    const KEYS: [&str; 7] = [
+        "command",
+        "path",
+        "file_path",
+        "pattern",
+        "query",
+        "url",
+        "prompt",
+    ];
+    KEYS.iter()
+        .find_map(|key| input.get(*key).and_then(serde_json::Value::as_str))
+        .map(|text| one_line(text, 80))
+        .unwrap_or_default()
+}
+
+fn short_id(id: &str) -> &str {
+    &id[..id.len().min(8)]
+}
+
+fn rule(width: usize) -> String {
+    "─".repeat(width)
+}
+
+/// Render a single event for the human stream.
 fn render_event(event: &AgentEvent, stats: &StreamStats) {
+    if !matches!(event, AgentEvent::TokensStreamed { .. }) {
+        clear_status(stats);
+    }
     match event {
-        AgentEvent::SessionStarted {
-            session_id: _,
-            model,
-            workspace: _,
-        } => {
-            print!("{}", theme::CLEAR_LINE);
-            println!();
-            println!(
-                "{} {}",
-                "Connected to".color(theme::SUCCESS),
-                model.color(theme::TEXT)
-            );
-            println!();
+        AgentEvent::SessionStarted { model, .. } => {
+            println!("  {}", model.color(theme::TEXT_DIM));
         }
-        AgentEvent::TokensStreamed { delta } => {
-            print!("{delta}");
-            stats.record_output_token();
+        AgentEvent::TokensStreamed { .. } => {
+            let count = stats.record_output_token();
+            if stdout_is_tty() && count % 32 == 1 {
+                print!(
+                    "\r{}  {}",
+                    theme::CLEAR_LINE,
+                    format!("writing… {} tokens", fmt_count(count)).color(theme::TEXT_DIM)
+                );
+                let _ = io::stdout().flush();
+                stats.status_visible.store(true, Ordering::Relaxed);
+            }
         }
-        AgentEvent::ToolCallStarted {
-            tool,
-            input: _,
-            call_id: _,
-        } => {
-            print!("{}", theme::CLEAR_LINE);
-            println!();
+        AgentEvent::ToolCallStarted { tool, input, .. } => {
+            let summary = tool_summary(input);
+            let detail = if summary.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", summary.color(theme::TEXT_DIM))
+            };
             println!(
-                "  {} {}",
-                "⚡".color(theme::TOOL_BG).bold(),
-                tool.to_uppercase().color(theme::TOOL_BG)
+                "  {} {}{detail}",
+                "⚡".color(theme::TOOL_BG),
+                tool.color(theme::TOOL_BG).bold()
             );
         }
-        AgentEvent::ToolCallCompleted { call_id: _, output } => {
-            print!("{}", theme::CLEAR_LINE);
-            println!();
+        AgentEvent::ToolCallCompleted { output, .. } => {
             if output.success {
                 println!(
-                    "  {} {}",
+                    "    {} {}",
                     "✓".color(theme::SUCCESS),
-                    "Tool completed".color(theme::TEXT_DIM)
+                    "done".color(theme::TEXT_DIM)
                 );
             } else {
+                let reason = output.error.as_deref().unwrap_or("failed");
                 println!(
-                    "  {} {}",
+                    "    {} {}",
                     "✗".color(theme::ERROR),
-                    output
-                        .error
-                        .as_deref()
-                        .unwrap_or("Tool failed")
-                        .color(theme::ERROR)
+                    one_line(reason, 160).color(theme::ERROR)
                 );
             }
         }
         AgentEvent::ApprovalRequested {
-            call_id: _,
-            tool,
-            description,
+            tool, description, ..
         } => {
-            print!("{}", theme::CLEAR_LINE);
-            println!();
             println!(
-                "  {} {}: {}",
+                "  {} {} {}",
                 "?".color(theme::WARNING).bold(),
                 tool.color(theme::WARNING),
-                description.color(theme::TEXT_DIM)
+                one_line(description, 160).color(theme::TEXT_DIM)
             );
         }
-        AgentEvent::ApprovalResolved {
-            call_id: _,
-            approved,
-        } => {
-            print!("{}", theme::CLEAR_LINE);
+        AgentEvent::ApprovalResolved { approved, .. } => {
             if *approved {
                 println!(
-                    "  {} {}",
+                    "    {} {}",
                     "✓".color(theme::SUCCESS),
-                    "Approved".color(theme::SUCCESS)
+                    "approved".color(theme::TEXT_DIM)
                 );
             } else {
                 println!(
-                    "  {} {}",
+                    "    {} {}",
                     "✗".color(theme::ERROR),
-                    "Denied".color(theme::ERROR)
+                    "denied".color(theme::ERROR)
                 );
             }
         }
         AgentEvent::QuestionRequested { question } => {
-            print!("{}", theme::CLEAR_LINE);
             println!();
             println!(
                 "  {} {}",
                 "?".color(theme::WARNING).bold(),
-                question.prompt.color(theme::TEXT)
+                question.prompt.color(theme::TEXT).bold()
             );
             println!(
                 "    {} {}",
                 "[0]".color(theme::SUCCESS),
                 format!("suggested: {}", question.suggested_answer).color(theme::TEXT_DIM)
             );
-            for (i, o) in question.options.iter().enumerate() {
+            for i in 0..question.options.len() {
                 println!(
-                    "    {} {} — {}",
+                    "    {} {}",
                     format!("[{}]", i + 1).color(theme::TOOL_BG),
-                    o.id.color(theme::TEXT_DIM),
                     question.option_label(i).color(theme::TEXT)
                 );
             }
             if question.allow_custom {
                 println!("    {}", "[c] custom text".color(theme::TEXT_DIM));
             }
-            println!();
         }
-        AgentEvent::QuestionResolved {
-            question_id,
-            selection,
-        } => {
-            print!("{}", theme::CLEAR_LINE);
+        AgentEvent::QuestionResolved { selection, .. } => {
+            let answer = match selection {
+                QuestionSelection::Option { option_id } => format!("option {option_id}"),
+                QuestionSelection::Custom { .. } => "custom answer".to_string(),
+                QuestionSelection::Suggested => "suggested answer".to_string(),
+            };
             println!(
-                "  {} question {} answered: {:?}",
+                "    {} {}",
                 "✓".color(theme::SUCCESS),
-                question_id.color(theme::TEXT_DIM),
-                selection
+                format!("answered: {answer}").color(theme::TEXT_DIM)
             );
         }
         AgentEvent::TodosUpdated { todos } => {
-            print!("{}", theme::CLEAR_LINE);
             let done = todos
                 .iter()
                 .filter(|t| {
@@ -440,14 +507,12 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
                 })
                 .count();
             println!(
-                "  {} todos updated ({}/{} done)",
+                "  {} {}",
                 "✓".color(theme::SUCCESS),
-                done,
-                todos.len()
+                format!("todos {done}/{} done", todos.len()).color(theme::TEXT_DIM)
             );
         }
         AgentEvent::ContextWarning { message } => {
-            print!("{}", theme::CLEAR_LINE);
             println!(
                 "  {} {}",
                 "!".color(theme::WARNING),
@@ -456,7 +521,6 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
         }
         AgentEvent::ContextCompaction { phase, message, .. } => {
             if phase == "completed" || phase == "dry_run" {
-                print!("{}", theme::CLEAR_LINE);
                 println!(
                     "  {} {}",
                     "↻".color(theme::TOOL_BG),
@@ -478,22 +542,32 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
             );
         }
         AgentEvent::SessionEnded { reason } => {
-            print!("{}", theme::CLEAR_LINE);
-            println!();
-            println!();
-            println!("  Session ended ({reason:?})");
+            let (label, color) = match reason {
+                EndReason::Completed => ("done", theme::SUCCESS),
+                EndReason::Cancelled => ("cancelled", theme::WARNING),
+                EndReason::Error => ("error", theme::ERROR),
+                EndReason::UserExit => ("exited", theme::TEXT_DIM),
+            };
             let (input, output) = (stats.input_tokens(), stats.output_tokens());
             let cache = match cache_hit_percent(input, stats.cached_input_tokens()) {
-                Some(percent) => format!(", {percent}% cached"),
+                Some(percent) => format!(" · {percent}% cached"),
                 None => String::new(),
             };
-            println!(
-                "  {input}/{output} tokens{cache}, {}",
+            let usage = format!(
+                "{} in · {} out{cache} · {}",
+                fmt_count(input),
+                fmt_count(output),
                 format_cost_usd(stats.estimated_cost_usd(), input + output)
+            );
+            println!();
+            println!(
+                "  {} {}  {}",
+                "●".color(color),
+                label.color(color),
+                usage.color(theme::TEXT_DIM)
             );
         }
         AgentEvent::Error { message } => {
-            print!("{}", theme::CLEAR_LINE);
             println!();
             println!(
                 "  {} {}",
@@ -506,18 +580,11 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
             task,
             ..
         } => {
-            print!("{}", theme::CLEAR_LINE);
-            println!();
-            let short = if child_session_id.len() > 8 {
-                &child_session_id[..8]
-            } else {
-                child_session_id.as_str()
-            };
             println!(
-                "  {} sub-agent {}… — {}",
+                "  {} sub-agent {} — {}",
                 "⚡".color(theme::TOOL_BG).bold(),
-                short,
-                task.chars().take(100).collect::<String>()
+                short_id(child_session_id).color(theme::TEXT_DIM),
+                one_line(task, 100).color(theme::TEXT_DIM)
             );
         }
         AgentEvent::ChildSessionActivity {
@@ -525,16 +592,10 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
             phase,
             detail,
         } => {
-            print!("{}", theme::CLEAR_LINE);
-            let short = if child_session_id.len() > 8 {
-                &child_session_id[..8]
-            } else {
-                child_session_id.as_str()
-            };
             println!(
-                "  {} {}… · {} · {}",
+                "  {} {} · {} · {}",
                 "↳".color(theme::TOOL_BG),
-                short,
+                short_id(child_session_id).color(theme::TEXT_DIM),
                 phase.color(theme::TEXT_DIM),
                 detail.color(theme::TEXT_DIM)
             );
@@ -544,48 +605,54 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
             status,
             ..
         } => {
-            print!("{}", theme::CLEAR_LINE);
-            println!();
-            let short = if child_session_id.len() > 8 {
-                &child_session_id[..8]
-            } else {
-                child_session_id.as_str()
-            };
             println!(
-                "  {} sub-agent {}… {}",
+                "  {} sub-agent {} {}",
                 "✓".color(theme::SUCCESS),
-                short,
+                short_id(child_session_id).color(theme::TEXT_DIM),
                 status.color(theme::TEXT_DIM)
             );
         }
-        AgentEvent::MessageReceived { role, content } => {
-            println!();
-            let header = match role.as_str() {
-                "user" => format!(" {} ", "YOU".to_uppercase())
-                    .on_color(theme::USER_BG)
-                    .white()
-                    .bold(),
-                "assistant" => format!(" {} ", "nca")
-                    .on_color(theme::ASSISTANT_BG)
-                    .white()
-                    .bold(),
-                _ => format!(" {} ", role.to_uppercase())
-                    .on_color(theme::WARNING)
-                    .white()
-                    .bold(),
-            };
-            println!("{header}");
-            println!();
-            for line in content.lines() {
-                if line.trim().is_empty() {
-                    println!();
-                } else if line.starts_with("```") {
-                    println!("{}", line.color(theme::TEXT_DIM));
-                } else {
-                    println!("{}", line.color(theme::TEXT));
+        AgentEvent::MessageReceived { role, content } => match role.as_str() {
+            "user" => {
+                println!();
+                let mut lines = content.lines();
+                if let Some(first) = lines.next() {
+                    println!("  {} {}", "❯".color(theme::USER_BG).bold(), first.bold());
+                }
+                for line in lines {
+                    println!("    {line}");
                 }
             }
-        }
+            "assistant" => {
+                if content.trim().is_empty() {
+                    return;
+                }
+                let width = text_width();
+                println!();
+                println!(
+                    "  {} {}",
+                    "nca".color(theme::ASSISTANT_BG).bold(),
+                    rule(width.saturating_sub(7)).color(theme::TEXT_DIM)
+                );
+                let body = markdown::render(content, width.saturating_sub(2));
+                let body = if stdout_is_colored() {
+                    body
+                } else {
+                    markdown::strip_ansi(&body)
+                };
+                for line in body.lines() {
+                    println!("  {line}");
+                }
+            }
+            other => {
+                println!();
+                println!(
+                    "  {} {}",
+                    other.color(theme::WARNING).bold(),
+                    content.color(theme::TEXT)
+                );
+            }
+        },
         _ => {}
     }
 }

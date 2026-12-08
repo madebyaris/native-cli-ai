@@ -2369,6 +2369,7 @@ dependencies = [
  "clap_complete",
  "cli-prompts",
  "colored",
+ "crossterm 0.29.0",
  "futures",
  "insta",
  "nca-acp",
@@ -2378,13 +2379,16 @@ dependencies = [
  "nca-runtime",
  "nca-tui",
  "predicates",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "similar",
+ "syntect",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
