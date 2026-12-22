@@ -4,11 +4,12 @@ use std::process::Command;
 
 /// Variables that make git act on a repository other than the one around its working
 /// directory. Git sets some of them for hooks, so anything started by a hook inherits them.
-/// This is `git rev-parse --local-env-vars` without the `GIT_CONFIG*` settings, which are
-/// meant to carry over.
-const REPOSITORY_VARS: [&str; 12] = [
+/// This is `git rev-parse --local-env-vars` without `GIT_CONFIG_PARAMETERS` and
+/// `GIT_CONFIG_COUNT`, which carry `git -c` settings that are meant to carry over.
+const REPOSITORY_VARS: [&str; 13] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
+    "GIT_CONFIG",
     "GIT_DIR",
     "GIT_GRAFT_FILE",
     "GIT_IMPLICIT_WORK_TREE",
@@ -36,7 +37,7 @@ mod tests {
     #[test]
     fn inherited_repository_variables_are_removed() {
         let command = super::command();
-        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        for name in super::REPOSITORY_VARS {
             assert!(
                 command
                     .get_envs()
