@@ -234,6 +234,7 @@ brave-api = "..."
 |---|---|---|---|
 | `keenable` | no (optional) | `KEENABLE_API_KEY` | Primary keyless search API; a key selects its authenticated endpoint |
 | `parallel` | no | — | Opt-in search through Parallel's public MCP server |
+| `specstream` | yes | `SPECSTREAM_API_KEY` | Opt-in search through SpecStream's MCP server |
 | `exa` | yes | `EXA_API_KEY` | Neural search with extracted highlights |
 | `tavily` | yes | `TAVILY_API_KEY` | `search_depth = "basic"` |
 | `serper` | yes | `SERPER_API_KEY` | Google results via Serper |
@@ -261,6 +262,21 @@ When nca reaches `parallel` in the list, it sends the search query to
 requests are anonymous and use the versioned `nca` User-Agent so Parallel can
 measure aggregate usage. The browser User-Agent setting applies to the other
 search backends.
+
+To try SpecStream first with Keenable as a fallback, set a key and the order:
+
+```toml
+[web]
+search_backends = ["specstream", "keenable"]
+
+[web.search_keys]
+specstream = "..." # or set SPECSTREAM_API_KEY
+```
+
+When nca reaches `specstream` in the list, it calls the `search_web` tool on
+`https://api.specstream.ai/mcp?tools=search` with the query, the result limit and
+`speed = "fast"`, and sends the key as a bearer token. Without a key the backend is
+skipped.
 
 ### Using the editor's search in ACP mode
 

@@ -24,11 +24,16 @@ const MIN_RELEVANCE_TOKEN_CHARS: usize = 3;
 
 const PARALLEL_ENDPOINT: &str = "https://mcp.parallel.ai/mcp";
 
+/// SpecStream's hosted MCP server, limited to its search tools.
+const SPECSTREAM_ENDPOINT: &str = "https://api.specstream.ai/mcp?tools=search";
+
 pub struct WebSearchTool {
     client: reqwest::Client,
     config: WebConfig,
     #[cfg(test)]
     parallel_endpoint: Option<String>,
+    #[cfg(test)]
+    specstream_endpoint: Option<String>,
 }
 
 impl WebSearchTool {
@@ -48,6 +53,8 @@ impl WebSearchTool {
             config,
             #[cfg(test)]
             parallel_endpoint: None,
+            #[cfg(test)]
+            specstream_endpoint: None,
         }
     }
 
@@ -147,6 +154,10 @@ impl WebSearchTool {
                 Ok(parse_keenable(&value))
             }
             Backend::Parallel => self.fetch_parallel(backend.endpoint(), query).await,
+            Backend::SpecStream => {
+                self.fetch_specstream(backend.endpoint(), query, limit, key.unwrap_or_default())
+                    .await
+            }
             Backend::Serper => {
                 let body = serde_json::json!({ "q": query, "num": limit });
                 let value = self
@@ -213,6 +224,32 @@ impl WebSearchTool {
                 .and_then(|()| client.call_tool("web_search", arguments));
             client.shutdown();
             parse_parallel(&result?)
+        })
+        .await
+        .map_err(|err| format!("MCP search task failed: {err}"))?
+    }
+
+    async fn fetch_specstream(
+        &self,
+        endpoint: &'static str,
+        query: &str,
+        limit: usize,
+        key: &str,
+    ) -> Result<Vec<SearchHit>, String> {
+        #[cfg(test)]
+        let endpoint = self.specstream_endpoint.as_deref().unwrap_or(endpoint);
+        let endpoint = endpoint.to_string();
+        let key = key.to_string();
+        let timeout = Duration::from_secs(self.config.timeout_secs);
+        let arguments = serde_json::json!({ "q": query, "num": limit, "speed": "fast" });
+        tokio::task::spawn_blocking(move || {
+            let mut client =
+                McpHttpClient::connect_with_key("specstream", &endpoint, &key, timeout)?;
+            let result = client
+                .initialize()
+                .and_then(|()| client.call_tool("search_web", arguments));
+            client.shutdown();
+            parse_specstream(&result?)
         })
         .await
         .map_err(|err| format!("MCP search task failed: {err}"))?
@@ -359,6 +396,7 @@ enum Backend {
     Tavily,
     Keenable,
     Parallel,
+    SpecStream,
     Serper,
     BraveApi,
     Brave,
@@ -374,6 +412,7 @@ impl Backend {
             "tavily" => Some(Self::Tavily),
             "keenable" => Some(Self::Keenable),
             "parallel" => Some(Self::Parallel),
+            "specstream" => Some(Self::SpecStream),
             "serper" => Some(Self::Serper),
             "brave-api" | "brave_api" => Some(Self::BraveApi),
             "brave" => Some(Self::Brave),
@@ -390,6 +429,7 @@ impl Backend {
             Self::Tavily => "tavily",
             Self::Keenable => "keenable",
             Self::Parallel => "parallel",
+            Self::SpecStream => "specstream",
             Self::Serper => "serper",
             Self::BraveApi => "brave-api",
             Self::Brave => "brave",
@@ -405,6 +445,7 @@ impl Backend {
             Self::Tavily => "https://api.tavily.com/search",
             Self::Keenable => "https://api.keenable.ai/v1/search/public",
             Self::Parallel => PARALLEL_ENDPOINT,
+            Self::SpecStream => SPECSTREAM_ENDPOINT,
             Self::Serper => "https://google.serper.dev/search",
             Self::BraveApi => "https://api.search.brave.com/res/v1/web/search",
             Self::Brave => "https://search.brave.com/search",
@@ -422,6 +463,7 @@ impl Backend {
             Self::Tavily => Some("TAVILY_API_KEY"),
             Self::Serper => Some("SERPER_API_KEY"),
             Self::BraveApi => Some("BRAVE_API_KEY"),
+            Self::SpecStream => Some("SPECSTREAM_API_KEY"),
             _ => None,
         }
     }
@@ -449,16 +491,7 @@ fn parse_parallel(value: &serde_json::Value) -> Result<Vec<SearchHit>, String> {
     Ok(results
         .iter()
         .filter_map(|result| {
-            let url = result["url"].as_str()?;
-            let source = reqwest::Url::parse(url).ok()?;
-            if !matches!(source.scheme(), "http" | "https")
-                || source.host_str().is_none()
-                || !source.username().is_empty()
-                || source.password().is_some()
-                || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-            {
-                return None;
-            }
+            let url = result["url"].as_str().filter(|url| is_plain_web_url(url))?;
             let title =
                 non_empty(json_string(result, &["title"])).unwrap_or_else(|| url.to_string());
             let snippet = result["excerpts"]
@@ -478,6 +511,63 @@ fn parse_parallel(value: &serde_json::Value) -> Result<Vec<SearchHit>, String> {
             })
         })
         .collect())
+}
+
+/// SpecStream's `search_web` tool: `structuredContent.sources[]` with `url`, `title`,
+/// and `snippet` or `highlights`. A failed call sets `isError` and explains it in `message`.
+fn parse_specstream(value: &serde_json::Value) -> Result<Vec<SearchHit>, String> {
+    if value["isError"].as_bool() == Some(true) {
+        let message = value
+            .pointer("/structuredContent/message")
+            .and_then(serde_json::Value::as_str)
+            .map(clean_text)
+            .and_then(non_empty)
+            .unwrap_or_else(|| "MCP search tool returned an error".into());
+        return Err(message);
+    }
+    let sources = value
+        .pointer("/structuredContent/sources")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("MCP search reply is missing structured sources")?;
+
+    Ok(sources
+        .iter()
+        .filter_map(|source| {
+            let url = source["url"].as_str().filter(|url| is_plain_web_url(url))?;
+            let title =
+                non_empty(json_string(source, &["title"])).unwrap_or_else(|| url.to_string());
+            let snippet = non_empty(json_string(source, &["snippet"]))
+                .unwrap_or_else(|| {
+                    let highlights: Vec<&str> = source["highlights"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect();
+                    clean_text(&highlights.join(" "))
+                })
+                .chars()
+                .take(400)
+                .collect();
+            Some(SearchHit {
+                title,
+                url: url.to_string(),
+                snippet,
+            })
+        })
+        .collect())
+}
+
+/// An http(s) URL with a host, no credentials, and no whitespace or control characters.
+fn is_plain_web_url(url: &str) -> bool {
+    let Ok(source) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    matches!(source.scheme(), "http" | "https")
+        && source.host_str().is_some()
+        && source.username().is_empty()
+        && source.password().is_none()
+        && !url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 /// Best human-readable explanation from a search API's error body.
@@ -1186,6 +1276,154 @@ mod tests {
         assert!(parse_parallel(&json!({"structuredContent": {"results": null}})).is_err());
         assert!(
             parse_parallel(&json!({"structuredContent": {"results": []}}))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn specstream_search_is_opt_in_and_sends_the_key_as_a_bearer_token() {
+        let defaults = WebSearchTool::new(WebConfig::default()).plan().0;
+        assert!(!defaults.contains(&Backend::SpecStream));
+        assert_eq!(Backend::from_name("SpecStream"), Some(Backend::SpecStream));
+        assert_eq!(Backend::SpecStream.key_env(), Some("SPECSTREAM_API_KEY"));
+
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("start MCP fixture");
+        let mut tool = WebSearchTool::new(WebConfig {
+            search_backends: vec!["specstream".into()],
+            search_keys: [("specstream".to_string(), " test-key ".to_string())].into(),
+            timeout_secs: 5,
+            ..WebConfig::default()
+        });
+        tool.specstream_endpoint =
+            Some(format!("http://{}/mcp?tools=search", server.server_addr()));
+        let fixture = std::thread::spawn(move || {
+            for method in [
+                "initialize",
+                "notifications/initialized",
+                "tools/call",
+                "DELETE",
+            ] {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("read MCP request")
+                    .expect("MCP request");
+                assert_eq!(request.url(), "/mcp?tools=search");
+                let header = |name: &'static str| {
+                    request
+                        .headers()
+                        .iter()
+                        .find(|header| header.field.equiv(name))
+                        .map(|header| header.value.as_str().to_string())
+                };
+                assert_eq!(header("Authorization").as_deref(), Some("Bearer test-key"));
+                assert_eq!(
+                    header("User-Agent").as_deref(),
+                    Some(concat!("nca/", env!("CARGO_PKG_VERSION")))
+                );
+                if method != "initialize" {
+                    assert_eq!(header("Mcp-Session-Id").as_deref(), Some("session"));
+                }
+                if method == "DELETE" {
+                    assert_eq!(request.method(), &tiny_http::Method::Delete);
+                    request.respond(tiny_http::Response::empty(200)).unwrap();
+                    continue;
+                }
+                let body: Value = serde_json::from_reader(request.as_reader()).expect("JSON-RPC");
+                assert_eq!(body["method"], method);
+                if method == "notifications/initialized" {
+                    request.respond(tiny_http::Response::empty(202)).unwrap();
+                    continue;
+                }
+                let result = if method == "initialize" {
+                    json!({ "protocolVersion": "2025-06-18" })
+                } else {
+                    assert_eq!(
+                        body["params"],
+                        json!({
+                            "name": "search_web",
+                            "arguments": { "q": "rust vec", "num": 2, "speed": "fast" }
+                        })
+                    );
+                    json!({
+                        "structuredContent": {
+                            "kind": "fact",
+                            "sources": [
+                                { "title": "No URL", "snippet": "rust vec" },
+                                { "url": "ftp://example.com/rust", "title": "rust vec" },
+                                { "url": "https://doc.rust-lang.org/std/vec/struct.Vec.html",
+                                  "title": "Vec in std::vec - Rust",
+                                  "snippet": "A contiguous growable array type." },
+                                { "url": "https://example.com/rust-vec", "title": null,
+                                  "snippet": null, "highlights": ["Rust Vec", "guide"] }
+                            ]
+                        }
+                    })
+                };
+                let reply = json!({ "jsonrpc": "2.0", "id": body["id"], "result": result });
+                let mut response = tiny_http::Response::from_string(reply.to_string()).with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                );
+                if method == "initialize" {
+                    response.add_header(
+                        tiny_http::Header::from_bytes("Mcp-Session-Id", "session").unwrap(),
+                    );
+                }
+                request.respond(response).unwrap();
+            }
+        });
+
+        let mut call = call("rust vec");
+        call.input["limit"] = json!(2);
+        let result = tool.execute(&call).await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(
+            result.output,
+            "- Vec in std::vec - Rust\n  URL: https://doc.rust-lang.org/std/vec/struct.Vec.html\n  Snippet: A contiguous growable array type.\n- https://example.com/rust-vec\n  URL: https://example.com/rust-vec\n  Snippet: Rust Vec guide"
+        );
+        fixture.join().expect("verify MCP wire requests");
+    }
+
+    #[tokio::test]
+    async fn specstream_without_a_key_is_skipped() {
+        let mut tool = tool(&["specstream"]);
+        // Nothing listens here; a request would fail with a connection error instead.
+        tool.specstream_endpoint = Some("http://127.0.0.1:9/mcp".into());
+        if std::env::var("SPECSTREAM_API_KEY").is_ok_and(|key| !key.trim().is_empty()) {
+            return;
+        }
+        let result = tool.execute(&call("rust vec")).await;
+        assert!(!result.success);
+        let error = result.error.unwrap_or_default();
+        assert!(
+            error.contains(
+                "specstream: no API key (set web.search_keys.specstream or SPECSTREAM_API_KEY)"
+            ),
+            "{error}"
+        );
+        assert!(!error.contains("request failed"), "{error}");
+    }
+
+    #[test]
+    fn specstream_reports_tool_errors_and_reads_only_structured_sources() {
+        assert_eq!(
+            parse_specstream(&json!({
+                "isError": true,
+                "structuredContent": { "status": "error", "message": "Out of credit", "http_status": 402 }
+            })),
+            Err("Out of credit".to_string())
+        );
+        assert!(parse_specstream(&json!({"isError": true})).is_err());
+        assert!(parse_specstream(&json!({"structuredContent": {"sources": null}})).is_err());
+        // The REST reply nests sources under `data`; the MCP tool result does not.
+        assert!(
+            parse_specstream(&json!({
+                "structuredContent": { "data": { "sources": [{ "url": "https://example.com" }] } }
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_specstream(&json!({"structuredContent": {"sources": []}}))
                 .unwrap()
                 .is_empty()
         );
