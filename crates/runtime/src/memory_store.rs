@@ -58,6 +58,15 @@ impl MemoryStore {
         let staging = self
             .path
             .with_extension(format!("json.{}.tmp", std::process::id()));
+        // Give the staging file the old file's permissions before any note goes into it.
+        if let Ok(existing) = tokio::fs::metadata(&self.path).await {
+            tokio::fs::File::create(&staging)
+                .await
+                .map_err(|err| err.to_string())?;
+            tokio::fs::set_permissions(&staging, existing.permissions())
+                .await
+                .map_err(|err| err.to_string())?;
+        }
         tokio::fs::write(&staging, raw)
             .await
             .map_err(|err| err.to_string())?;
@@ -130,6 +139,23 @@ mod tests {
         let state = store.load().await.expect("load");
         let ids: Vec<_> = state.notes.iter().map(|note| note.id.as_str()).collect();
         assert_eq!(ids, ["mine", "s2"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saving_keeps_the_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path().join("memory.json"));
+        store.save(&MemoryState::default()).await.expect("create");
+        std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+
+        store.save(&MemoryState::default()).await.expect("replace");
+
+        let mode = std::fs::metadata(store.path()).expect("stat").permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
     }
 
     #[tokio::test]
