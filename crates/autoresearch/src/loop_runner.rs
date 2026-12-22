@@ -190,7 +190,7 @@ impl AutoResearchLoop {
                 tracing::info!("Already on branch {}", branch_name);
             } else {
                 // Check if we should create or switch
-                let output = std::process::Command::new("git")
+                let output = nca_common::git::command()
                     .current_dir(&self.experiment_config.working_dir)
                     .args(["rev-parse", "--verify", &format!("origin/{}", branch_name)])
                     .output();
