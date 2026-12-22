@@ -150,10 +150,9 @@ async fn run_service_session_with_startup(
     let subagent_task = if let Some(spawn_rx) = handle.take_spawn_rx() {
         Some(spawn_subagent_consumer(
             spawn_rx,
-            info.session_id.clone(),
+            supervisor.watch_parent_context(),
             info.workspace_root.clone(),
             request.config.clone(),
-            supervisor.agent().messages.clone(),
             supervisor.event_tx(),
         ))
     } else {

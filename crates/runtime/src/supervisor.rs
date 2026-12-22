@@ -35,16 +35,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub type ApprovalPendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalVerdict>>>>;
 pub type QuestionPendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<QuestionSelection>>>>;
 type EventFanoutCallback = Box<dyn Fn(&EventEnvelope) + Send>;
 
+/// The parent state a sub-agent starts from.
+#[derive(Debug, Clone, Default)]
+pub struct ParentContext {
+    pub session_id: String,
+    pub summary: String,
+}
+
 /// Reusable runtime supervisor that owns session lifecycle, IPC, event fanout,
 /// and command handling.
 pub struct Supervisor {
     pub session_id: String,
+    /// What a sub-agent spawned now would inherit; follows turns and `/new`.
+    parent_tx: watch::Sender<ParentContext>,
     pub workspace_root: PathBuf,
     /// Root for project memory and the session store (see `SupervisorConfig::state_root`).
     pub state_root: PathBuf,
@@ -285,6 +294,10 @@ impl Supervisor {
         agent.set_request_token_budget(Some(context_manager.config().context_window_target));
 
         let mut sup = Self {
+            parent_tx: watch::Sender::new(ParentContext {
+                session_id: session_id.clone(),
+                summary: String::new(),
+            }),
             session_id,
             workspace_root,
             state_root,
@@ -415,6 +428,7 @@ impl Supervisor {
         let window = sup.context_manager.config().context_window_target;
         sup.agent.set_request_token_budget(Some(window));
         sup.refresh_system_prompt();
+        sup.publish_parent_context(None);
         Ok(sup)
     }
 
@@ -463,6 +477,8 @@ impl Supervisor {
                 self.model
             )));
         }
+
+        self.publish_parent_context(Some(prompt));
 
         // Refresh dynamic harness (env / todos / memory) before every turn.
         self.refresh_system_prompt();
@@ -695,9 +711,11 @@ impl Supervisor {
                 .await;
         }
         self.refresh_session_summary();
-        if self.config.memory.auto_compact_on_finish {
+        if self.config.memory.auto_compact_on_finish
+            && let Some(digest) = self.memory_digest()
+        {
             let _ = self
-                .append_memory_note("session-summary", self.session_summary.clone())
+                .append_memory_note("session-summary", Some(digest))
                 .await;
         }
         self.run_session_hook(
@@ -782,8 +800,9 @@ impl Supervisor {
         self.todos.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    pub fn compact_summary(&self) -> String {
-        build_parent_summary(&self.agent.messages)
+    /// Digest saved by `/compact` and `/new`; `None` when there is nothing to remember.
+    pub fn memory_digest(&self) -> Option<String> {
+        build_memory_digest(&self.agent.messages)
     }
 
     /// Name for the session, set by `/rename`. Blank names clear the title.
@@ -827,9 +846,42 @@ impl Supervisor {
         resolve_memory_path(&self.config, &self.state_root)
     }
 
-    /// Reset for a fresh session: new ID, rebuild system prompt, clear lineage and cost.
-    pub fn reset_for_new_session(&mut self) {
+    /// End the current session and carry on in a new one. The old one stays resumable.
+    pub async fn start_new_session(&mut self) -> Result<(), String> {
+        self.finish(EndReason::Completed).await;
+        // The old session no longer runs here: release its process id and socket so
+        // `attach` and `cancel` cannot reach this process through them.
+        let endpoint = self.socket_path.take();
+        self.pid = None;
+        self.save().await?;
+        self.reset_for_new_session();
+        self.pid = Some(std::process::id());
+        self.socket_path =
+            endpoint.map(|endpoint| crate::ipc::readdress_endpoint(endpoint, &self.session_id));
+        self.save().await?;
+        self.update_last_session().await?;
+        // Event log writers switch files when they see the new id.
+        if let Some(tx) = self.agent.event_sender() {
+            let _ = tx
+                .send(AgentEvent::SessionStarted {
+                    session_id: self.session_id.clone(),
+                    workspace: self.workspace_root.clone(),
+                    model: self.model.clone(),
+                })
+                .await;
+        }
+        self.run_session_hook(HookEventKind::SessionStart, json!(self.snapshot()))
+            .await;
+        Ok(())
+    }
+
+    /// Reset for a fresh session: new ID, rebuild system prompt, clear lineage, todos and cost.
+    fn reset_for_new_session(&mut self) {
         self.session_id = generate_session_id();
+        self.agent.approval.clear_session_allows();
+        if let Ok(mut todos) = self.todos.lock() {
+            todos.clear();
+        }
         self.agent.messages.clear();
         self.child_session_ids.clear();
         self.parent_session_id = None;
@@ -844,6 +896,20 @@ impl Supervisor {
         self.session_store =
             SessionStore::new(resolve_sessions_dir(&self.config, &self.state_root));
         self.refresh_system_prompt();
+        self.publish_parent_context(None);
+    }
+
+    fn publish_parent_context(&self, prompt: Option<&str>) {
+        let mut summary = build_parent_summary(&self.agent.messages);
+        if let Some(prompt) = prompt {
+            summary.push_str(&build_parent_summary(&[
+                nca_common::message::Message::user(prompt),
+            ]));
+        }
+        self.parent_tx.send_replace(ParentContext {
+            session_id: self.session_id.clone(),
+            summary,
+        });
     }
 
     /// Build a harness snapshot from current workspace, config, memory, and todos.
@@ -883,6 +949,7 @@ impl Supervisor {
         state
             .notes
             .into_iter()
+            .filter(|note| !is_transcript_dump(&note.kind, &note.content))
             .map(|note| HarnessMemoryNote {
                 kind: note.kind,
                 content: note.content,
@@ -892,6 +959,10 @@ impl Supervisor {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn watch_parent_context(&self) -> watch::Receiver<ParentContext> {
+        self.parent_tx.subscribe()
     }
 
     pub fn status(&self) -> &SessionStatus {
@@ -1413,23 +1484,23 @@ pub async fn cleanup_stale_sessions(session_store: &SessionStore) {
 /// and runs child sessions. Each child session inherits parent context.
 pub fn spawn_subagent_consumer(
     mut spawn_rx: mpsc::Receiver<SpawnRequest>,
-    parent_session_id: String,
+    parent: watch::Receiver<ParentContext>,
     workspace_root: PathBuf,
     config: NcaConfig,
-    parent_messages: Vec<nca_common::message::Message>,
     event_tx: Option<tokio::sync::mpsc::Sender<AgentEvent>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let parent_sessions_dir = resolve_sessions_dir(&config, &workspace_root);
-        let parent_summary = build_parent_summary(&parent_messages);
 
         while let Some(req) = spawn_rx.recv().await {
-            let parent_session_id = parent_session_id.clone();
+            let ParentContext {
+                session_id: parent_session_id,
+                summary: parent_summary,
+            } = parent.borrow().clone();
             let workspace_root = workspace_root.clone();
             let config = config.clone();
             let event_tx = event_tx.clone();
             let parent_store = SessionStore::new(parent_sessions_dir.clone());
-            let parent_summary = parent_summary.clone();
             let resolved_skills = match SkillCatalog::resolve_requested_commands(
                 &workspace_root,
                 &config.harness.skill_directories,
@@ -1581,40 +1652,86 @@ async fn append_child_to_parent(store: &SessionStore, parent_id: &str, child_id:
     }
 }
 
-/// Build a concise summary of the parent conversation for context inheritance.
+/// The log file a writer should move to for `event`: set once a front end has started another
+/// session, so each session's events land in its own file.
+pub fn rotated_event_log(current: &Path, event: &AgentEvent) -> Option<PathBuf> {
+    let AgentEvent::SessionStarted { session_id, .. } = event else {
+        return None;
+    };
+    let next = current.with_file_name(format!("{session_id}.events.jsonl"));
+    (next != current).then_some(next)
+}
+
+/// Recent conversation handed to a sub-agent. The system prompt is left out (the child
+/// builds its own); summaries of compacted history are kept.
 fn build_parent_summary(messages: &[nca_common::message::Message]) -> String {
     use nca_common::message::Role;
 
-    let mut summary = String::new();
-    let recent: Vec<_> = messages
+    let relevant: Vec<_> = messages
         .iter()
-        .filter(|m| matches!(m.role, Role::User | Role::Assistant | Role::System))
+        .filter_map(|msg| {
+            let body = msg.content.event_preview();
+            let role = match msg.role {
+                Role::User => "User",
+                Role::Assistant if !body.trim().is_empty() => "Assistant",
+                Role::System if body.starts_with("## Conversation Summary") => "Summary",
+                _ => return None,
+            };
+            Some((role, body))
+        })
         .collect();
 
-    let window = if recent.len() > 10 {
-        &recent[recent.len() - 10..]
-    } else {
-        &recent
-    };
-
-    for msg in window {
-        let role = match msg.role {
-            Role::User => "User",
-            Role::Assistant => "Assistant",
-            Role::System => "System",
-            Role::Tool => continue,
-        };
-        let body = msg.content.event_preview();
-        let content = if body.len() > 500 {
-            let truncated: String = body.chars().take(500).collect();
-            format!("{truncated}...")
+    let mut summary = String::new();
+    for (role, body) in &relevant[relevant.len().saturating_sub(10)..] {
+        let content = if body.chars().count() > 500 {
+            format!("{}...", body.chars().take(500).collect::<String>())
         } else {
-            body
+            body.clone()
         };
         summary.push_str(&format!("[{role}]: {content}\n\n"));
     }
 
     summary
+}
+
+/// Short note about a conversation for long-term memory: what was asked first and how it
+/// last ended. `None` when the user has not said anything yet. Stays within the length the
+/// harness keeps per note.
+fn build_memory_digest(messages: &[nca_common::message::Message]) -> Option<String> {
+    use nca_common::message::Role;
+
+    let flat = |text: String, max: usize| {
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if joined.chars().count() <= max {
+            joined
+        } else {
+            let mut cut: String = joined.chars().take(max - 1).collect();
+            cut.push('…');
+            cut
+        }
+    };
+
+    let asked = messages.iter().find(|m| m.role == Role::User)?;
+    let mut digest = format!("Asked: {}", flat(asked.event_preview(), 150));
+    let answered = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::Assistant)
+        .map(|m| flat(m.content.event_preview(), 220))
+        .find(|text| !text.is_empty());
+    if let Some(answer) = answered {
+        digest.push_str(&format!(" | Outcome: {answer}"));
+    }
+    Some(digest)
+}
+
+/// Summaries written before digests existed are raw transcripts, often starting with nca's
+/// own system prompt. Injecting one back only adds noise, so they are ignored.
+fn is_transcript_dump(kind: &str, content: &str) -> bool {
+    kind == "session-summary"
+        && ["[System]:", "[User]:", "[Assistant]:"]
+            .iter()
+            .any(|marker| content.starts_with(marker))
 }
 
 /// Configuration for spawning a child session.
@@ -1956,6 +2073,89 @@ mod tests {
         fs::write(sessions_dir.join(format!("{id}.json")), json).expect("write session");
     }
 
+    #[test]
+    fn summaries_leave_out_the_system_prompt() {
+        let messages = vec![
+            Message::system("You are nca, a coding agent."),
+            Message::system("## Conversation Summary (Earlier Context)\n\nUses Rust."),
+            Message::user("what stack do I use?"),
+            Message::assistant("Rust and Tokio."),
+        ];
+
+        let parent = build_parent_summary(&messages);
+        assert!(!parent.contains("You are nca"));
+        assert!(parent.starts_with("[Summary]:"));
+        assert_eq!(
+            build_memory_digest(&messages).as_deref(),
+            Some("Asked: what stack do I use? | Outcome: Rust and Tokio.")
+        );
+        assert_eq!(build_memory_digest(&messages[..2]), None);
+        assert!(is_transcript_dump("session-summary", "[User]: hi"));
+        assert!(!is_transcript_dump("note", "[User]: keep my note"));
+    }
+
+    #[tokio::test]
+    async fn new_session_gets_its_own_id_log_and_file() {
+        let _env = NCA_HOME_LOCK.lock().await;
+        let home = tempfile::tempdir().expect("home");
+        unsafe { std::env::set_var("NCA_HOME", home.path()) };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = NcaConfig::default();
+        config.provider.minimax.api_key = Some("test-key".into());
+        let mut sup = Supervisor::create(SupervisorConfig {
+            config,
+            workspace_root: temp.path().to_path_buf(),
+            state_root: None,
+            safe_mode: false,
+            interactive_approvals: false,
+            session_id: None,
+            approval_handler: None,
+            orchestration_context: None,
+            enable_ipc: false,
+        })
+        .await
+        .expect("create");
+        let mut events = sup.take_handle().take_event_rx().expect("event channel");
+        let watched = sup.watch_parent_context();
+        let old_id = sup.session_id().to_string();
+        let old_log = sup.event_log_path();
+        sup.agent_mut().messages.push(Message::user("first"));
+        sup.todos.lock().expect("todos").push(AgentTodo {
+            id: "1".into(),
+            content: "old work".into(),
+            status: Default::default(),
+            source: Default::default(),
+        });
+
+        sup.publish_parent_context(None);
+        assert!(watched.borrow().summary.contains("first"));
+
+        sup.start_new_session().await.expect("new session");
+
+        let new_id = sup.session_id().to_string();
+        assert_ne!(new_id, old_id);
+        assert_eq!(watched.borrow().session_id, new_id);
+        assert_eq!(watched.borrow().summary, "");
+        assert!(sup.todos().is_empty());
+        let saved = sup.session_store().load(&new_id).await.expect("new file");
+        assert!(saved.messages.iter().all(|m| m.role == Role::System));
+        assert!(sup.session_store().load(&old_id).await.is_ok());
+
+        // Writers move to the new file when the announcement reaches them, not before.
+        let mut log = old_log.clone();
+        let mut ended_in_old_log = false;
+        while let Ok(event) = events.try_recv() {
+            if let Some(next) = rotated_event_log(&log, &event) {
+                log = next;
+            }
+            if matches!(event, AgentEvent::SessionEnded { .. }) {
+                ended_in_old_log = log == old_log;
+            }
+        }
+        assert!(ended_in_old_log);
+        assert_eq!(log, sup.event_log_path());
+    }
+
     #[tokio::test]
     async fn resume_keeps_one_system_prompt_at_the_front() {
         let _env = NCA_HOME_LOCK.lock().await;
@@ -2131,10 +2331,13 @@ mod tests {
         let (spawn_tx, spawn_rx) = mpsc::channel(1);
         let handle = spawn_subagent_consumer(
             spawn_rx,
-            "parent-1".into(),
+            watch::channel(ParentContext {
+                session_id: "parent-1".into(),
+                summary: String::new(),
+            })
+            .1,
             temp.path().to_path_buf(),
             NcaConfig::default(),
-            vec![],
             None,
         );
 

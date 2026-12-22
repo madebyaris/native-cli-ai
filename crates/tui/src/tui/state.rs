@@ -1,9 +1,11 @@
 //! Transcript + status driven by `AgentEvent`.
 
+use super::history::PromptHistory;
 use super::overlay::{UiOverlay, UiOverlayKind};
 use nca_common::config::ProviderKind;
 use nca_common::event::{AgentEvent, BusyState, InteractiveQuestionPayload, QuestionSelection};
 use nca_common::message::ImageAttachment;
+use nca_common::session::short_id;
 use nca_common::todo::{AgentTodo, TodoStatus};
 use ratatui::text::Line;
 use serde_json::Value;
@@ -134,6 +136,8 @@ pub struct TuiSessionState {
     pub input_tokens: u64,
     /// Prompt tokens served from the provider's cache, from the latest `CostUpdated`.
     pub cached_input_tokens: u64,
+    /// Prompt tokens of the latest request alone.
+    pub context_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
     pub started: Instant,
@@ -166,6 +170,12 @@ pub struct TuiSessionState {
     pub at_menu_index: usize,
     /// Ctrl+X leader key pending (next keypress is dispatched as shortcut).
     pub leader_pending: bool,
+    /// Submitted prompts, recalled with Up and Down.
+    pub prompt_history: PromptHistory,
+    /// When Ctrl+C was last pressed; a second press soon after exits.
+    pub ctrl_c_armed: Option<Instant>,
+    /// Whether the app receives mouse events (`/mouse` toggles it).
+    pub mouse_capture: bool,
     /// When true, the onboarding gate is active — connect modal is locked open.
     pub onboarding_mode: bool,
     /// Result of the most recent API key validation attempt (None = no attempt yet).
@@ -230,6 +240,7 @@ impl TuiSessionState {
             permission_mode,
             input_tokens: 0,
             cached_input_tokens: 0,
+            context_tokens: 0,
             output_tokens: 0,
             cost_usd: 0.0,
             started: Instant::now(),
@@ -248,6 +259,9 @@ impl TuiSessionState {
             pending_api_key_provider: None,
             at_menu_index: 0,
             leader_pending: false,
+            prompt_history: PromptHistory::default(),
+            ctrl_c_armed: None,
+            mouse_capture: true,
             onboarding_mode: false,
             validation_status: None,
             state_version: 1,
@@ -1125,6 +1139,38 @@ impl TuiSessionState {
         lines
     }
 
+    /// Show a notice, replacing any earlier one that starts with `prefix` so that repeating
+    /// an action does not fill the transcript.
+    pub fn replace_notice(&mut self, prefix: &str, text: String) {
+        self.blocks.retain(
+            |block| !matches!(block, DisplayBlock::System(line) if line.starts_with(prefix)),
+        );
+        self.blocks.push(DisplayBlock::System(text));
+        self.mark_transcript_dirty();
+    }
+
+    /// Record a Ctrl+C. True when it follows another within two seconds, which means exit.
+    pub fn press_ctrl_c(&mut self, now: Instant) -> bool {
+        const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+        let again = self
+            .ctrl_c_armed
+            .is_some_and(|at| now.duration_since(at) <= WINDOW);
+        self.ctrl_c_armed = Some(now);
+        again
+    }
+
+    /// Add prompts from a replayed transcript to the Up/Down history.
+    pub fn seed_prompt_history(&mut self) {
+        for block in &self.blocks {
+            // The composer is one line; longer entries are expanded skills or presets.
+            if let DisplayBlock::User(text) = block
+                && !text.contains('\n')
+            {
+                self.prompt_history.push(text);
+            }
+        }
+    }
+
     /// Drop live approval/question prompts so cancel returns the composer to normal input.
     pub fn dismiss_interactive_prompts(&mut self) {
         let had = self.active_approval.is_some() || self.active_question.is_some();
@@ -1378,7 +1424,9 @@ impl TuiSessionState {
                 cached_input_tokens,
                 output_tokens,
                 estimated_cost_usd,
+                context_tokens,
             } => {
+                self.context_tokens = *context_tokens;
                 self.input_tokens = *input_tokens;
                 self.cached_input_tokens = *cached_input_tokens;
                 self.output_tokens = *output_tokens;
@@ -1414,7 +1462,7 @@ impl TuiSessionState {
                 task,
                 ..
             } => {
-                let short = short_session_prefix(child_session_id);
+                let short = short_id(child_session_id);
                 let task_s = truncate(task, 200);
                 if let Some(row) = self
                     .subagents
@@ -1436,7 +1484,7 @@ impl TuiSessionState {
                     });
                 }
                 self.blocks.push(DisplayBlock::System(format!(
-                    "Sub-agent {short}… — {}",
+                    "Sub-agent {short} — {}",
                     truncate(task, 80)
                 )));
             }
@@ -1445,7 +1493,7 @@ impl TuiSessionState {
                 phase,
                 detail,
             } => {
-                let short = short_session_prefix(child_session_id);
+                let short = short_id(child_session_id);
                 let d = truncate(detail, 120);
                 let (parsed_in, parsed_out) = if phase == "tokens" {
                     let mut parts = detail.splitn(2, '/');
@@ -1504,7 +1552,7 @@ impl TuiSessionState {
                 }
                 if phase != "tokens" {
                     self.blocks
-                        .push(DisplayBlock::System(format!("↳ {short}… · {phase} · {d}")));
+                        .push(DisplayBlock::System(format!("↳ {short} · {phase} · {d}")));
                 }
             }
             AgentEvent::ChildSessionCompleted {
@@ -1512,7 +1560,7 @@ impl TuiSessionState {
                 status,
                 ..
             } => {
-                let short = short_session_prefix(child_session_id);
+                let short = short_id(child_session_id);
                 if let Some(row) = self
                     .subagents
                     .iter_mut()
@@ -1523,7 +1571,7 @@ impl TuiSessionState {
                     row.detail = status.clone();
                 }
                 self.blocks.push(DisplayBlock::System(format!(
-                    "Sub-agent {short}… done: {status}"
+                    "Sub-agent {short} done: {status}"
                 )));
             }
             AgentEvent::BusyStateChanged { state } => {
@@ -1563,10 +1611,6 @@ impl TuiSessionState {
             _ => {}
         }
     }
-}
-
-fn short_session_prefix(id: &str) -> &str {
-    if id.len() > 8 { &id[..8] } else { id }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1662,6 +1706,23 @@ fn format_tool_input(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_quick_second_ctrl_c_exits() {
+        let mut state = TuiSessionState::new(
+            "session".into(),
+            "model".into(),
+            "@build".into(),
+            "AcceptEdits".into(),
+            PathBuf::from("."),
+        );
+        let start = Instant::now();
+        let later = start + std::time::Duration::from_secs(5);
+        assert!(!state.press_ctrl_c(start));
+        assert!(!state.press_ctrl_c(later), "the first press expired");
+        assert!(state.press_ctrl_c(later + std::time::Duration::from_secs(1)));
+    }
+
     use nca_common::event::{
         AgentEvent, InteractiveQuestionPayload, QuestionOption, QuestionSelection,
     };

@@ -15,7 +15,7 @@ struct IpcFanout {
 /// Disk + IPC + TUI state; starts IPC command consumer when needed.
 pub fn spawn_tui_bridge(
     mut rx: tokio::sync::mpsc::Receiver<AgentEvent>,
-    log_path: std::path::PathBuf,
+    mut log_path: std::path::PathBuf,
     ipc_handle: Option<IpcHandle>,
     approval_pending: Option<ApprovalPendingMap>,
     question_pending: Option<QuestionPendingMap>,
@@ -37,15 +37,23 @@ pub fn spawn_tui_bridge(
     let ipc = event_tx_ipc.map(|tx| IpcFanout { tx });
 
     tokio::spawn(async move {
-        let mut log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .await
-            .ok();
+        let open = |path: std::path::PathBuf| async move {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .await
+                .ok()
+        };
+        let mut log_file = open(log_path.clone()).await;
 
         let mut event_id: u64 = 0;
         while let Some(event) = rx.recv().await {
+            if let Some(next) = supervisor::rotated_event_log(&log_path, &event) {
+                log_path = next;
+                log_file = open(log_path.clone()).await;
+                event_id = 0;
+            }
             event_id += 1;
             let envelope = EventEnvelope::new(event_id, event.clone());
 

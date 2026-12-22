@@ -6,6 +6,7 @@ pub mod busy_indicator;
 pub mod composer;
 pub mod connect_modal;
 pub mod git;
+pub mod history;
 pub mod input;
 pub mod layout;
 pub mod matcher;

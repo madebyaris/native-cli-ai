@@ -330,6 +330,8 @@ impl AgentLoop {
         let mut verification_nudged = false;
         // Harness note for the next request only. It reaches the model but never enters history.
         let mut pending_nudge: Option<Message> = None;
+        // Estimate of the latest request, used when a provider reports no usage.
+        let mut request_estimate = 0_u64;
 
         let final_text = loop {
             if self.is_cancelled() {
@@ -362,6 +364,11 @@ impl AgentLoop {
             if let Some(note) = pending_nudge.take() {
                 request_messages.push(note);
             }
+            request_estimate = (request_messages
+                .iter()
+                .map(|message| message.content.approx_chars())
+                .sum::<usize>()
+                / 4) as u64;
             let tools = self.tool_definitions();
             let mut model_turn = self
                 .request_model_turn(&request_messages, &tools, workspace_root, turn)
@@ -611,6 +618,7 @@ impl AgentLoop {
                 cached_input_tokens: self.cost_tracker.cached_input_tokens,
                 output_tokens: self.cost_tracker.output_tokens,
                 estimated_cost_usd: self.cost_tracker.estimated_cost_usd(),
+                context_tokens: request_estimate,
             })
             .await;
         }
@@ -758,6 +766,7 @@ impl AgentLoop {
         let mut out = ModelTurn::default();
         let mut cancel_poll = tokio::time::interval(Duration::from_millis(25));
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut usage = TokenUsage::default();
         loop {
             let chunk = tokio::select! {
                 _ = cancel_poll.tick() => {
@@ -766,6 +775,8 @@ impl AgentLoop {
                             message: "Run cancelled while streaming model output".into(),
                         })
                         .await;
+                        // Tokens reported before the cancel were still spent.
+                        self.record_usage(usage).await;
                         return Err(ProviderError::Other("run cancelled".into()));
                     }
                     continue;
@@ -821,25 +832,12 @@ impl AgentLoop {
                     cache_write_input_tokens,
                     output_tokens,
                 } => {
-                    // Priced at the model active for this call, so a mid-session switch is exact.
-                    let price =
-                        price_for_provider(self.provider_kind, &self.model, &self.price_overrides);
-                    self.cost_tracker.add(
-                        TokenUsage {
-                            input: input_tokens,
-                            cached_input: cached_input_tokens,
-                            cache_write_input: cache_write_input_tokens,
-                            output: output_tokens,
-                        },
-                        price,
-                    );
-                    self.emit(AgentEvent::CostUpdated {
-                        input_tokens: self.cost_tracker.input_tokens,
-                        cached_input_tokens: self.cost_tracker.cached_input_tokens,
-                        output_tokens: self.cost_tracker.output_tokens,
-                        estimated_cost_usd: self.cost_tracker.estimated_cost_usd(),
-                    })
-                    .await;
+                    // Reports are cumulative for the request and some gateways repeat them
+                    // on every chunk, so keep the latest and count the request once.
+                    usage.input = usage.input.max(input_tokens);
+                    usage.cached_input = usage.cached_input.max(cached_input_tokens);
+                    usage.cache_write_input = usage.cache_write_input.max(cache_write_input_tokens);
+                    usage.output = usage.output.max(output_tokens);
                 }
                 StreamChunk::UsageMeta { .. } => {}
                 StreamChunk::Finish { reason } => out.finish_reason = Some(reason),
@@ -847,7 +845,27 @@ impl AgentLoop {
                 StreamChunk::Done => break,
             }
         }
+        self.record_usage(usage).await;
         Ok(out)
+    }
+
+    /// Add one request's tokens to the session totals.
+    async fn record_usage(&mut self, usage: TokenUsage) {
+        if usage.input == 0 && usage.output == 0 {
+            return;
+        }
+        // Priced at the model active for this call, so a mid-session switch is exact.
+        let price = price_for_provider(self.provider_kind, &self.model, &self.price_overrides);
+        let context_tokens = usage.input;
+        self.cost_tracker.add(usage, price);
+        self.emit(AgentEvent::CostUpdated {
+            input_tokens: self.cost_tracker.input_tokens,
+            cached_input_tokens: self.cost_tracker.cached_input_tokens,
+            output_tokens: self.cost_tracker.output_tokens,
+            estimated_cost_usd: self.cost_tracker.estimated_cost_usd(),
+            context_tokens,
+        })
+        .await;
     }
 
     /// Sleep for `duration`, returning false early if the run is cancelled.
@@ -936,6 +954,10 @@ impl AgentLoop {
         let mut tickets: Vec<Ticket> = Vec::with_capacity(tool_calls.len());
 
         for call in tool_calls {
+            if self.is_cancelled() {
+                tickets.push(Ticket::Resolved(cancelled_result(&call.id)));
+                continue;
+            }
             let tier = self.approval.check(&call.name, &call.input.to_string());
 
             match tier {
@@ -970,7 +992,20 @@ impl AgentLoop {
                             )
                             .await;
                     }
-                    let verdict = self.approval.resolve(call, &description).await;
+                    let verdict = unless_cancelled(
+                        self.cancel_flag.clone(),
+                        self.approval.resolve(call, &description),
+                    )
+                    .await;
+                    let Some(verdict) = verdict else {
+                        self.emit(AgentEvent::ApprovalResolved {
+                            call_id: call.id.clone(),
+                            approved: false,
+                        })
+                        .await;
+                        tickets.push(Ticket::Resolved(cancelled_result(&call.id)));
+                        continue;
+                    };
                     let approved = verdict.is_approved();
                     self.emit(AgentEvent::ApprovalResolved {
                         call_id: call.id.clone(),
@@ -1080,7 +1115,11 @@ impl AgentLoop {
             .into_iter()
             .partition(|(_, call)| is_interactive_tool(&call.name));
 
-        if !parallel.is_empty() {
+        if self.is_cancelled() {
+            for (i, call) in &parallel {
+                results[*i] = Some(cancelled_result(&call.id));
+            }
+        } else if !parallel.is_empty() {
             let futs = parallel.iter().map(|(i, call)| {
                 let fut = self.tools.execute(call);
                 async move { (*i, fut.await) }
@@ -1092,16 +1131,12 @@ impl AgentLoop {
         }
 
         for (i, call) in interactive {
-            if self.is_cancelled() {
-                results[i] = Some(ToolResult {
-                    call_id: call.id.clone(),
-                    success: false,
-                    output: String::new(),
-                    error: Some("run cancelled while waiting for interactive tool".into()),
-                });
-                continue;
-            }
-            results[i] = Some(self.tools.execute(&call).await);
+            let result = if self.is_cancelled() {
+                None
+            } else {
+                unless_cancelled(self.cancel_flag.clone(), self.tools.execute(&call)).await
+            };
+            results[i] = Some(result.unwrap_or_else(|| cancelled_result(&call.id)));
         }
 
         // Fill pre-resolved slots
@@ -1203,6 +1238,33 @@ fn format_tool_result(result: &nca_common::tool::ToolResult) -> String {
             .error
             .clone()
             .unwrap_or_else(|| "tool failed".to_string())
+    }
+}
+
+/// Result recorded for a call that never ran, so history has an answer for every call.
+fn cancelled_result(call_id: &str) -> ToolResult {
+    ToolResult {
+        call_id: call_id.to_string(),
+        success: false,
+        output: String::new(),
+        error: Some("run cancelled".into()),
+    }
+}
+
+/// Wait for `future`, giving up once `cancel` is set. Approvals and questions can otherwise
+/// keep a cancelled run alive until they time out.
+async fn unless_cancelled<T>(
+    cancel: Arc<AtomicBool>,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let cancelled = async {
+        while !cancel.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::select! {
+        output = future => Some(output),
+        () = cancelled => None,
     }
 }
 
@@ -1696,6 +1758,81 @@ mod loop_tests {
             .expect_err("empty output must fail");
         assert!(err.to_string().contains("empty response"), "{err}");
         assert_eq!(requests.lock().expect("requests").len(), 3);
+    }
+
+    /// Never answers, like a user who walked away from an approval prompt.
+    struct SilentApprover;
+
+    #[async_trait]
+    impl crate::approval::ApprovalHandler for SilentApprover {
+        async fn resolve(&self, _call: &ToolCall, _description: &str) -> ApprovalVerdict {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_usage_counts_once_per_request() {
+        let usage = |input_tokens, output_tokens| StreamChunk::Usage {
+            input_tokens,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+            output_tokens,
+        };
+        let (mut agent, _requests) = agent_with(
+            vec![Ok(vec![
+                usage(4695, 1),
+                usage(4695, 2),
+                StreamChunk::TextDelta("done".into()),
+                usage(0, 3),
+                StreamChunk::Done,
+            ])],
+            8,
+            vec![],
+        );
+
+        agent
+            .run_turn("hello", Path::new("."), &[])
+            .await
+            .expect("turn");
+
+        assert_eq!(agent.cost_tracker.input_tokens, 4695);
+        assert_eq!(agent.cost_tracker.output_tokens, 3);
+    }
+
+    #[tokio::test]
+    async fn cancel_ends_an_unanswered_approval_and_answers_every_call() {
+        let (mut agent, _requests) = agent_with(
+            vec![Ok(vec![
+                call("1", "execute_bash", json!({ "command": "rm -rf build" })),
+                call("2", "execute_bash", json!({ "command": "rm -rf dist" })),
+                StreamChunk::Done,
+            ])],
+            8,
+            vec![Box::new(FakeTool {
+                name: "execute_bash",
+            })],
+        );
+        agent.approval =
+            ApprovalPolicy::new(PermissionConfig::default()).with_handler(Arc::new(SilentApprover));
+        let flag = agent.cancel_handle();
+        let canceller = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::SeqCst);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(agent.run_turn("clean", Path::new("."), &[]), canceller)
+        })
+        .await
+        .expect("cancel must end a pending approval");
+
+        assert!(result.is_err());
+        let answered: Vec<_> = agent
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(answered, ["1", "2"]);
     }
 
     /// Never answers, like an endpoint that accepted the connection and then stalled.
