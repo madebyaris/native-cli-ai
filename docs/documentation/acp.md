@@ -1,7 +1,7 @@
 # Desktop Clients (ACP)
 
 `nca acp` runs nca as an **Agent Client Protocol** server on stdin/stdout. Desktop
-clients that speak ACP — T3 Code, Termul, Zed, and others — can launch it as a
+clients that speak ACP — T3 Code, Troupe, Zed, and others — can launch it as a
 normal local agent, with no Node.js, no bridge process, and no second binary.
 
 ```bash
@@ -24,7 +24,7 @@ same everywhere:
 | Working directory | the project the client wants nca to work on |
 
 - **T3 Code** — Settings → Providers → Local ACP command. Paste `nca` and `acp`.
-- **Termul** — `AgentConfig { command: "nca", args: ["acp"] }`.
+- **[Troupe](https://usetroupe.dev/)** (formerly Termul): Settings → Agents → Add custom agent, then paste `{"name": "nca", "command": "nca", "args": ["acp"]}`.
 - **Zed** — an `agent_servers` entry with `command: "nca"`, `args: ["acp"]`.
 
 Optional flags:

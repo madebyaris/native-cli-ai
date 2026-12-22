@@ -72,7 +72,7 @@ nca --permission-mode bypass-permissions
 ### `nca acp`
 
 Serve the Agent Client Protocol (ACP v1) on stdin/stdout so desktop clients
-(T3 Code, Termul, Zed, ...) can drive nca as a local agent. stdout carries only
+(T3 Code, Troupe, Zed, ...) can drive nca as a local agent. stdout carries only
 JSON-RPC; logs go to stderr. It never prompts for input, so an API key must
 already be configured.
 
