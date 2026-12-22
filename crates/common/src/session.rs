@@ -6,6 +6,13 @@ use std::path::PathBuf;
 
 use crate::message::Message;
 
+/// The part of a session id that tells sessions apart. Ids look like
+/// `session-<micros>-<pid>-<n>`, so a leading prefix is the same for all of them.
+pub fn short_id(id: &str) -> String {
+    let parts: Vec<&str> = id.rsplit('-').take(2).collect();
+    parts.into_iter().rev().collect::<Vec<_>>().join("-")
+}
+
 /// Metadata for a persisted session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -205,6 +212,15 @@ pub enum SessionStatus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_id_keeps_the_unique_tail_of_a_session_id() {
+        assert_eq!(
+            super::short_id("session-1796713860902308-99622-4"),
+            "99622-4"
+        );
+        assert_eq!(super::short_id("abc"), "abc");
+    }
+
     use super::OrchestrationContext;
     use super::{SessionMeta, SessionState, SessionStatus};
     use crate::todo::{AgentTodo, TodoStatus};

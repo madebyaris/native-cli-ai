@@ -81,8 +81,9 @@ Type `/` to access slash commands. In the TUI, this opens an inline autocomplete
 | `/help` | Show help with all commands and keyboard shortcuts |
 | `/status` | Display session status (ID, model, agent profile, permission mode) |
 | `/clear` | Clear the screen |
+| `/mouse` | Toggle mouse capture for this run |
 | `/exit`, `/quit`, `/q` | Exit the session |
-| `/new` | Start a new session |
+| `/new` | Start a new session; the previous one is saved and can be resumed with `nca resume` |
 | `/export` | Export the current session to markdown |
 | `/stop` | Cancel the current agent turn |
 
@@ -121,12 +122,12 @@ Available agent profiles:
 
 | Command | Description |
 |---------|-------------|
-| `/compact` | Compact session context (summarize and trim history) |
+| `/compact` | Save a short session summary to memory (history itself is fitted to the model window on every request) |
 | `/copy` | Copy the latest assistant response to the clipboard (TUI) |
 | `/rename <name>` | Name this session so it is easy to find in session lists (`nca sessions` shows the name) |
 | `/todos` | Show the session todo list (sidebar also shows a compact view) |
 | `/thinking` | Toggle thinking/reasoning visibility |
-| `/sessions` | List and switch between sessions |
+| `/sessions`, `/session` | List saved sessions; picking another shows the `nca resume` command to switch |
 | `/agents` | List child sub-agent sessions |
 | `/logs` | View session event log |
 | `/attach` | Attach to a session |
@@ -140,6 +141,7 @@ Available agent profiles:
 |---------|-------------|
 | `/skills` | List discovered skills |
 | `/memory [text]` | Show memory notes, or add a note |
+| `/memory forget <id>` | Delete one note by its id, or every note saved by a session id |
 | `/mcp` | List MCP servers |
 | `/permissions [mode]` | Show or set permission mode |
 | `/permission-bypass` | Toggle permission bypass |
@@ -178,9 +180,10 @@ Available agent profiles:
 |----------|--------|
 | `Enter` | Send message |
 | `Esc` | Cancel current agent turn / close modal |
-| `Ctrl+C` | Cancel request |
+| `Ctrl+C` | Stop the running turn, or clear the input when idle; press twice to exit |
 | `Ctrl+L` | Clear screen |
 | `Ctrl+Q` | Exit |
+| `↑` / `↓` | Recall previous / next prompt |
 | `Mouse wheel` | Scroll output |
 | `PageUp` / `PageDown` | Scroll the transcript one page (works without the mouse) |
 | `End` | Jump to bottom of transcript (on empty input) |
@@ -265,7 +268,7 @@ Mouse drag-selection is limited while the TUI owns the terminal. Use:
 
 - `/copy` or `Ctrl+Shift+C` to copy the latest assistant response
 - Native terminal **Shift+drag** selection as a fallback when you need arbitrary transcript text
-- `[ui] mouse_capture = false` in config to let the terminal own the mouse, so plain drag-select works. In that mode scroll with `PageUp` / `PageDown`
+- `/mouse` to hand the mouse to the terminal for the current run, or `[ui] mouse_capture = false` in config to make that the default, so plain drag-select works. In that mode scroll with `PageUp` / `PageDown`
 
 ## Session Todos
 

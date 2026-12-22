@@ -7,6 +7,7 @@ use colored::Colorize;
 use nca_common::event::{
     AgentEvent, EndReason, EventEnvelope, InteractiveQuestionPayload, QuestionSelection,
 };
+use nca_common::session::short_id;
 use nca_core::cost::{cache_hit_percent, format_cost_usd};
 use nca_runtime::ipc::IpcHandle;
 use nca_runtime::supervisor;
@@ -180,7 +181,7 @@ pub fn spawn_stream_task(
 pub fn spawn_event_fanout_task(
     rx: tokio::sync::mpsc::Receiver<AgentEvent>,
     mode: StreamMode,
-    log_path: std::path::PathBuf,
+    mut log_path: std::path::PathBuf,
     event_tx_ipc: Option<tokio::sync::broadcast::Sender<String>>,
     question_pending: Option<QuestionPendingMap>,
 ) -> tokio::task::JoinHandle<()> {
@@ -208,17 +209,25 @@ pub fn spawn_event_fanout_task(
         use tokio::fs::OpenOptions;
         use tokio::io::AsyncWriteExt;
 
-        let mut log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .await
-            .ok();
+        let open = |path: std::path::PathBuf| async move {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .await
+                .ok()
+        };
+        let mut log_file = open(log_path.clone()).await;
 
         let mut event_id: u64 = 0;
         let mut rx = rx;
         let qp = question_pending;
         while let Some(event) = rx.recv().await {
+            if let Some(next) = supervisor::rotated_event_log(&log_path, &event) {
+                log_path = next;
+                log_file = open(log_path.clone()).await;
+                event_id = 0;
+            }
             event_id += 1;
             let envelope = EventEnvelope::new(event_id, event.clone());
 
@@ -378,11 +387,6 @@ fn tool_summary(input: &serde_json::Value) -> String {
 }
 
 /// Session ids share a long prefix (`session-<time>-<pid>-<n>`); show the unique tail.
-fn short_id(id: &str) -> String {
-    let parts: Vec<&str> = id.rsplit('-').take(2).collect();
-    parts.into_iter().rev().collect::<Vec<_>>().join("-")
-}
-
 fn rule(width: usize) -> String {
     "─".repeat(width)
 }
@@ -535,6 +539,7 @@ fn render_event(event: &AgentEvent, stats: &StreamStats) {
             cached_input_tokens,
             output_tokens,
             estimated_cost_usd,
+            ..
         } => {
             stats.update_cost(
                 *input_tokens,
@@ -686,16 +691,5 @@ mod tests {
             },
         };
         render_human_event(&ev);
-    }
-}
-
-#[cfg(test)]
-mod short_id_tests {
-    use super::short_id;
-
-    #[test]
-    fn short_id_keeps_the_unique_tail_of_a_session_id() {
-        assert_eq!(short_id("session-1796713860902308-99622-4"), "99622-4");
-        assert_eq!(short_id("abc"), "abc");
     }
 }

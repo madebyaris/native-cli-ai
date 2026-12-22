@@ -291,6 +291,11 @@ impl ApprovalPolicy {
         }
     }
 
+    /// Forget "always allow" answers; they belong to one session.
+    pub fn clear_session_allows(&mut self) {
+        self.session_allow.clear();
+    }
+
     pub fn with_handler(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
         self.handler = Some(handler);
         self

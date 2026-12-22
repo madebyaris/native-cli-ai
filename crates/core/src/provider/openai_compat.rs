@@ -210,12 +210,18 @@ pub fn spawn_openai_stream_with_meta(
         let mut finish_reason: Option<String> = None;
         let mut reasoning_tokens: u64 = 0;
         let mut api_cost_usd: Option<f64> = None;
+        // Usage is cumulative for the request and some gateways repeat it on every chunk,
+        // so only the last one is reported.
+        let mut usage_report: Option<StreamChunk> = None;
 
         while let Some(item) = byte_stream.next().await {
             let chunk = match item {
                 Ok(chunk) => chunk,
                 Err(err) => {
                     // Half-received tool calls are dropped so a broken stream never runs them.
+                    if let Some(usage) = usage_report.take() {
+                        let _ = tx.send(usage).await;
+                    }
                     let _ = tx
                         .send(StreamChunk::Failed(format!(
                             "{provider_name} stream error: {}",
@@ -246,6 +252,9 @@ pub fn spawn_openai_stream_with_meta(
 
                 let data = line["data:".len()..].trim();
                 if data == "[DONE]" {
+                    if let Some(usage) = usage_report.take() {
+                        let _ = tx.send(usage).await;
+                    }
                     if reasoning_tokens > 0 || api_cost_usd.is_some() || !dropped_params.is_empty()
                     {
                         let _ = tx
@@ -270,6 +279,9 @@ pub fn spawn_openai_stream_with_meta(
                         .get("message")
                         .and_then(Value::as_str)
                         .map_or_else(|| error.to_string(), str::to_string);
+                    if let Some(usage) = usage_report.take() {
+                        let _ = tx.send(usage).await;
+                    }
                     let _ = tx
                         .send(StreamChunk::Failed(format!(
                             "{provider_name} stream error: {message}"
@@ -294,15 +306,13 @@ pub fn spawn_openai_stream_with_meta(
                         api_cost_usd = Some(cost);
                     }
                     if input_tokens > 0 || output_tokens > 0 {
-                        let _ = tx
-                            .send(StreamChunk::Usage {
-                                input_tokens,
-                                cached_input_tokens: cached_prompt_tokens(usage),
-                                // OpenAI-style caches do not charge for writes.
-                                cache_write_input_tokens: 0,
-                                output_tokens,
-                            })
-                            .await;
+                        usage_report = Some(StreamChunk::Usage {
+                            input_tokens,
+                            cached_input_tokens: cached_prompt_tokens(usage),
+                            // OpenAI-style caches do not charge for writes.
+                            cache_write_input_tokens: 0,
+                            output_tokens,
+                        });
                     }
                 }
 
@@ -352,6 +362,9 @@ pub fn spawn_openai_stream_with_meta(
             }
         }
 
+        if let Some(usage) = usage_report.take() {
+            let _ = tx.send(usage).await;
+        }
         if reasoning_tokens > 0 || api_cost_usd.is_some() || !dropped_params.is_empty() {
             let _ = tx
                 .send(StreamChunk::UsageMeta {
@@ -675,6 +688,29 @@ mod tests {
             map.insert(name.clone(), HeaderValue::from_str(value).expect("header"));
         }
         map
+    }
+
+    #[tokio::test]
+    async fn repeated_usage_is_reported_once() {
+        let chunks = stream_chunks(sse(&[
+            r#"{"choices":[{"index":0,"delta":{"content":"a"}}],"usage":{"prompt_tokens":4695,"completion_tokens":1}}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"b"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4695,"completion_tokens":2}}"#,
+            "[DONE]",
+        ]))
+        .await;
+
+        let usage: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Usage {
+                    input_tokens,
+                    output_tokens,
+                    ..
+                } => Some((*input_tokens, *output_tokens)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usage, [(4695, 2)]);
     }
 
     #[tokio::test]

@@ -75,6 +75,21 @@ impl IpcServer {
     }
 }
 
+/// Re-address a running server to another session. The listener follows a renamed Unix
+/// socket; a Windows endpoint is a port derived from the first id and stays where it is.
+pub fn readdress_endpoint(endpoint: PathBuf, session_id: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let next = endpoint.with_file_name(format!("{session_id}.sock"));
+        if std::fs::rename(&endpoint, &next).is_ok() {
+            return next;
+        }
+    }
+    #[cfg(windows)]
+    let _ = session_id;
+    endpoint
+}
+
 pub struct IpcHandle {
     socket_path: PathBuf,
     event_tx: broadcast::Sender<String>,

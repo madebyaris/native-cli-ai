@@ -611,6 +611,7 @@ impl AgentLoop {
                 cached_input_tokens: self.cost_tracker.cached_input_tokens,
                 output_tokens: self.cost_tracker.output_tokens,
                 estimated_cost_usd: self.cost_tracker.estimated_cost_usd(),
+                context_tokens: estimated_input,
             })
             .await;
         }
@@ -838,6 +839,7 @@ impl AgentLoop {
                         cached_input_tokens: self.cost_tracker.cached_input_tokens,
                         output_tokens: self.cost_tracker.output_tokens,
                         estimated_cost_usd: self.cost_tracker.estimated_cost_usd(),
+                        context_tokens: input_tokens,
                     })
                     .await;
                 }
@@ -936,6 +938,10 @@ impl AgentLoop {
         let mut tickets: Vec<Ticket> = Vec::with_capacity(tool_calls.len());
 
         for call in tool_calls {
+            if self.is_cancelled() {
+                tickets.push(Ticket::Resolved(cancelled_result(&call.id)));
+                continue;
+            }
             let tier = self.approval.check(&call.name, &call.input.to_string());
 
             match tier {
@@ -970,7 +976,20 @@ impl AgentLoop {
                             )
                             .await;
                     }
-                    let verdict = self.approval.resolve(call, &description).await;
+                    let verdict = unless_cancelled(
+                        self.cancel_flag.clone(),
+                        self.approval.resolve(call, &description),
+                    )
+                    .await;
+                    let Some(verdict) = verdict else {
+                        self.emit(AgentEvent::ApprovalResolved {
+                            call_id: call.id.clone(),
+                            approved: false,
+                        })
+                        .await;
+                        tickets.push(Ticket::Resolved(cancelled_result(&call.id)));
+                        continue;
+                    };
                     let approved = verdict.is_approved();
                     self.emit(AgentEvent::ApprovalResolved {
                         call_id: call.id.clone(),
@@ -1080,7 +1099,11 @@ impl AgentLoop {
             .into_iter()
             .partition(|(_, call)| is_interactive_tool(&call.name));
 
-        if !parallel.is_empty() {
+        if self.is_cancelled() {
+            for (i, call) in &parallel {
+                results[*i] = Some(cancelled_result(&call.id));
+            }
+        } else if !parallel.is_empty() {
             let futs = parallel.iter().map(|(i, call)| {
                 let fut = self.tools.execute(call);
                 async move { (*i, fut.await) }
@@ -1092,16 +1115,12 @@ impl AgentLoop {
         }
 
         for (i, call) in interactive {
-            if self.is_cancelled() {
-                results[i] = Some(ToolResult {
-                    call_id: call.id.clone(),
-                    success: false,
-                    output: String::new(),
-                    error: Some("run cancelled while waiting for interactive tool".into()),
-                });
-                continue;
-            }
-            results[i] = Some(self.tools.execute(&call).await);
+            let result = if self.is_cancelled() {
+                None
+            } else {
+                unless_cancelled(self.cancel_flag.clone(), self.tools.execute(&call)).await
+            };
+            results[i] = Some(result.unwrap_or_else(|| cancelled_result(&call.id)));
         }
 
         // Fill pre-resolved slots
@@ -1203,6 +1222,33 @@ fn format_tool_result(result: &nca_common::tool::ToolResult) -> String {
             .error
             .clone()
             .unwrap_or_else(|| "tool failed".to_string())
+    }
+}
+
+/// Result recorded for a call that never ran, so history has an answer for every call.
+fn cancelled_result(call_id: &str) -> ToolResult {
+    ToolResult {
+        call_id: call_id.to_string(),
+        success: false,
+        output: String::new(),
+        error: Some("run cancelled".into()),
+    }
+}
+
+/// Wait for `future`, giving up once `cancel` is set. Approvals and questions can otherwise
+/// keep a cancelled run alive until they time out.
+async fn unless_cancelled<T>(
+    cancel: Arc<AtomicBool>,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let cancelled = async {
+        while !cancel.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::select! {
+        output = future => Some(output),
+        () = cancelled => None,
     }
 }
 
@@ -1696,6 +1742,52 @@ mod loop_tests {
             .expect_err("empty output must fail");
         assert!(err.to_string().contains("empty response"), "{err}");
         assert_eq!(requests.lock().expect("requests").len(), 3);
+    }
+
+    /// Never answers, like a user who walked away from an approval prompt.
+    struct SilentApprover;
+
+    #[async_trait]
+    impl crate::approval::ApprovalHandler for SilentApprover {
+        async fn resolve(&self, _call: &ToolCall, _description: &str) -> ApprovalVerdict {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_ends_an_unanswered_approval_and_answers_every_call() {
+        let (mut agent, _requests) = agent_with(
+            vec![Ok(vec![
+                call("1", "execute_bash", json!({ "command": "rm -rf build" })),
+                call("2", "execute_bash", json!({ "command": "rm -rf dist" })),
+                StreamChunk::Done,
+            ])],
+            8,
+            vec![Box::new(FakeTool {
+                name: "execute_bash",
+            })],
+        );
+        agent.approval =
+            ApprovalPolicy::new(PermissionConfig::default()).with_handler(Arc::new(SilentApprover));
+        let flag = agent.cancel_handle();
+        let canceller = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::SeqCst);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(agent.run_turn("clean", Path::new("."), &[]), canceller)
+        })
+        .await
+        .expect("cancel must end a pending approval");
+
+        assert!(result.is_err());
+        let answered: Vec<_> = agent
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(answered, ["1", "2"]);
     }
 
     /// Never answers, like an endpoint that accepted the connection and then stalled.

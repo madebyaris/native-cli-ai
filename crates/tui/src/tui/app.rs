@@ -24,7 +24,9 @@ use crate::tui::matcher::OptionMatcher;
 use crate::tui::state::{
     CustomProviderSetupStep, DisplayBlock, ModelPickerAction, ModelPickerEntry, TuiSessionState,
 };
-use crate::tui::terminal::{is_actionable_key, restore_terminal, setup_terminal};
+use crate::tui::terminal::{
+    is_actionable_key, restore_terminal, set_mouse_capture, setup_terminal,
+};
 use crate::tui::theme;
 use crate::tui::transcript::{
     ensure_transcript_cache, live_activity_lines, parse_approval_verdict, transcript_lines,
@@ -36,6 +38,7 @@ use crossterm::{
 };
 use nca_common::config::{ProviderCompatibility, ProviderKind};
 use nca_common::event::{BusyState, QuestionSelection};
+use nca_common::session::short_id;
 use nca_core::approval::suggest_allow_pattern;
 use nca_core::cost::{cache_hit_percent, format_cost_usd};
 use ratatui::{
@@ -160,6 +163,8 @@ fn permission_status_span(mode: &str) -> Span<'static> {
     }
 }
 
+const CTRL_C_NOTICE: &str = "Press Ctrl+C";
+
 fn escape_cancels_active_turn(state: &TuiSessionState) -> bool {
     matches!(
         state.current_busy_state,
@@ -223,6 +228,13 @@ pub fn run_blocking(
 ) -> anyhow::Result<()> {
     let _ = version_rx.borrow_and_update();
     let mut terminal = setup_terminal(mouse_capture)?;
+    let mut applied_mouse_capture = mouse_capture;
+    if !mouse_capture {
+        set_mouse_capture(false)?;
+    }
+    if let Ok(mut g) = state.lock() {
+        g.mouse_capture = mouse_capture;
+    }
 
     // Load slash entries once: hardcoded commands + discovered skills
     let skill_dirs = vec![PathBuf::from(".nca/skills")];
@@ -273,7 +285,10 @@ pub fn run_blocking(
             {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            terminal = setup_terminal(mouse_capture)?;
+            terminal = setup_terminal(applied_mouse_capture)?;
+            if !applied_mouse_capture {
+                set_mouse_capture(false)?;
+            }
             // Keys typed while the editor ran belong to the editor, not to a prompt here:
             // discard whatever is still queued so nothing is submitted by accident.
             while poll(Duration::from_millis(0)).unwrap_or(false) {
@@ -294,6 +309,14 @@ pub fn run_blocking(
                 g.mark_dirty();
                 let _ = version_tx.send(g.state_version);
             }
+        }
+        let wanted_mouse_capture = state
+            .lock()
+            .map(|g| g.mouse_capture)
+            .unwrap_or(applied_mouse_capture);
+        if wanted_mouse_capture != applied_mouse_capture {
+            set_mouse_capture(wanted_mouse_capture)?;
+            applied_mouse_capture = wanted_mouse_capture;
         }
         let version_changed = version_rx.has_changed().unwrap_or(false);
         {
@@ -367,7 +390,7 @@ pub fn run_blocking(
                 };
 
                 let title = format!(
-                    " transcript — {} lines (↑↓ wheel · End bottom) ",
+                    " transcript — {} lines (wheel/PgUp · End bottom) ",
                     total
                 );
                 let main = Paragraph::new(Text::from(visible))
@@ -405,7 +428,7 @@ pub fn run_blocking(
                         )),
                         Line::from(ws_line),
                         Line::default(),
-                        Line::from(format!("session {}", &g.session_id[..8.min(g.session_id.len())])),
+                        Line::from(format!("session {}", short_id(&g.session_id))),
                         Line::from(format!("model   {}", g.model)),
                         Line::from(format!("agent   {}", g.agent_profile)),
                         Line::from(format!("mode    {}", g.permission_mode)),
@@ -444,6 +467,7 @@ pub fn run_blocking(
                         None => String::new(),
                     };
                     let usage_lines = vec![
+                        Line::from(format!("context {}", g.context_tokens)),
                         Line::from(format!("input   {}{cache_note}", g.input_tokens)),
                         Line::from(format!("output  {}", g.output_tokens)),
                         Line::from(format!("total   {total}")),
@@ -524,7 +548,7 @@ pub fn run_blocking(
                     } else {
                         for row in g.subagents.iter().take(8) {
                             let dot = if row.running { "●" } else { "○" };
-                            let id8 = sidebar_fit(&row.id, 8);
+                            let id = sidebar_fit(&short_id(&row.id), 12);
                             let ph = sidebar_fit(&row.phase, 11);
                             todo_lines.push(Line::from(vec![
                                 Span::styled(
@@ -535,7 +559,7 @@ pub fn run_blocking(
                                         theme::MUTED
                                     }),
                                 ),
-                                Span::styled(format!("{id8} "), Style::default().fg(theme::TEXT)),
+                                Span::styled(format!("{id} "), Style::default().fg(theme::TEXT)),
                                 Span::styled(ph, Style::default().fg(theme::TOOL)),
                             ]));
                             if row.tokens_in > 0 || row.tokens_out > 0 {
@@ -713,7 +737,7 @@ pub fn run_blocking(
                 if sidebar_opt.is_none() {
                     status_spans.push(Span::raw(" │ "));
                     status_spans.push(Span::styled(
-                        g.session_id[..8.min(g.session_id.len())].to_string(),
+                        short_id(&g.session_id),
                         Style::default().fg(theme::MUTED),
                     ));
                     let cache_note = cache_hit_percent(g.input_tokens, g.cached_input_tokens)
@@ -1919,12 +1943,38 @@ pub fn run_blocking(
                     }
                 }
                 Event::Key(key) if is_actionable_key(&key) => {
+                    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+                        let exit = g.press_ctrl_c(std::time::Instant::now());
+                        let busy = escape_cancels_active_turn(&g);
+                        if busy || exit {
+                            if let Some(ref flag) = cancel_flag {
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            g.dismiss_interactive_prompts();
+                        }
+                        if exit {
+                            g.should_exit = true;
+                            let _ = cmd_tx.try_send(TuiCmd::Exit);
+                            break;
+                        }
+                        if busy {
+                            let _ = cmd_tx.try_send(TuiCmd::CancelTurn);
+                        } else if g.overlay.is_open() && !g.onboarding_mode {
+                            g.close_api_key_modal();
+                            g.close_overlay();
+                        } else {
+                            g.input_buffer.clear();
+                            g.cursor_char_idx = 0;
+                        }
+                        g.replace_notice(CTRL_C_NOTICE, format!("{CTRL_C_NOTICE} again to exit"));
+                        continue;
+                    }
+                    g.ctrl_c_armed = None;
+
                     if g.command_palette_open() {
                         match (key.code, key.modifiers) {
                             (KeyCode::Esc, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
                                 g.close_command_palette();
-                                g.command_palette_query_mut().unwrap().clear();
-                                *g.palette_index_mut().unwrap() = 0;
                             }
                             (KeyCode::Up, _) => {
                                 if g.palette_index() > 0 {
@@ -1952,8 +2002,6 @@ pub fn run_blocking(
                                     None
                                 };
                                 g.close_command_palette();
-                                g.command_palette_query_mut().unwrap().clear();
-                                *g.palette_index_mut().unwrap() = 0;
                                 if let Some(command) = command {
                                     drop(g);
                                     let _ = cmd_tx.try_send(TuiCmd::Submit(command));
@@ -2689,13 +2737,6 @@ pub fn run_blocking(
                             drop(g);
                             let _ = cmd_tx.try_send(TuiCmd::CopyLastAssistant);
                         }
-                        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                            if let Some(ref flag) = cancel_flag {
-                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            g.dismiss_interactive_prompts();
-                            let _ = cmd_tx.try_send(TuiCmd::CancelTurn);
-                        }
                         (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
                             g.blocks.clear();
                             g.streaming_assistant = None;
@@ -2915,6 +2956,9 @@ pub fn run_blocking(
                                 ));
                                 continue;
                             }
+                            if g.pending_api_key_provider.is_none() {
+                                g.prompt_history.push(&line);
+                            }
                             drop(g);
                             let _ = cmd_tx.try_send(TuiCmd::Submit(line));
                         }
@@ -2965,70 +3009,46 @@ pub fn run_blocking(
                             let max = g.input_buffer.chars().count();
                             g.cursor_char_idx = (g.cursor_char_idx + 1).min(max);
                         }
-                        (KeyCode::Up, _) => {
+                        (KeyCode::Up | KeyCode::Down, _) => {
+                            let up = key.code == KeyCode::Up;
+                            let browsing = g.prompt_history.is_browsing(&g.input_buffer);
                             let at_matches = at_completion_matches(
                                 &workspace_files,
                                 &g.input_buffer,
                                 g.cursor_char_idx,
                             );
-                            if !at_matches.is_empty()
+                            let slash_count =
+                                filter_slash_entries(&slash_entries, &g.input_buffer).len();
+                            if !browsing
+                                && !at_matches.is_empty()
                                 && at_completion_active(&g.input_buffer, g.cursor_char_idx)
                             {
-                                g.at_menu_index = g.at_menu_index.saturating_sub(1);
-                            } else {
-                                let slash_filtered =
-                                    filter_slash_entries(&slash_entries, &g.input_buffer);
-                                if !slash_filtered.is_empty()
-                                    && slash_panel_visible(&g.input_buffer)
-                                {
-                                    g.slash_menu_index = g.slash_menu_index.saturating_sub(1);
+                                g.at_menu_index = if up {
+                                    g.at_menu_index.saturating_sub(1)
                                 } else {
-                                    g.transcript_follow_tail = false;
-                                    g.scroll_lines = g.scroll_lines.saturating_sub(1);
-                                }
-                            }
-                        }
-                        (KeyCode::Down, _) => {
-                            let at_matches = at_completion_matches(
-                                &workspace_files,
-                                &g.input_buffer,
-                                g.cursor_char_idx,
-                            );
-                            if !at_matches.is_empty()
-                                && at_completion_active(&g.input_buffer, g.cursor_char_idx)
+                                    (g.at_menu_index + 1) % at_matches.len()
+                                };
+                            } else if !browsing
+                                && slash_count > 0
+                                && slash_panel_visible(&g.input_buffer)
                             {
-                                let n = at_matches.len();
-                                g.at_menu_index = (g.at_menu_index + 1) % n;
-                            } else {
-                                let slash_filtered =
-                                    filter_slash_entries(&slash_entries, &g.input_buffer);
-                                if !slash_filtered.is_empty()
-                                    && slash_panel_visible(&g.input_buffer)
-                                {
-                                    let n = slash_filtered.len();
-                                    g.slash_menu_index = (g.slash_menu_index + 1) % n;
+                                g.slash_menu_index = if up {
+                                    g.slash_menu_index.saturating_sub(1)
                                 } else {
-                                    let sz = terminal.size().ok();
-                                    if let Some(sz) = sz {
-                                        let area = Rect::new(0, 0, sz.width, sz.height);
-                                        let (main_area, _) = layout_with_sidebar(area);
-                                        let sh = composer_chrome_height(
-                                            &slash_entries,
-                                            &workspace_files,
-                                            &g.input_buffer,
-                                            g.cursor_char_idx,
-                                        );
-                                        let (tr, _, _, _) = layout_chunks(main_area, sh);
-                                        let lines =
-                                            transcript_lines(&g, tr.width.saturating_sub(2));
-                                        let total = lines.len();
-                                        let th = tr.height.saturating_sub(2) as usize;
-                                        let max_scroll = total.saturating_sub(th);
-                                        g.scroll_lines = (g.scroll_lines + 1).min(max_scroll);
-                                        if g.scroll_lines >= max_scroll {
-                                            g.transcript_follow_tail = true;
-                                        }
-                                    }
+                                    (g.slash_menu_index + 1) % slash_count
+                                };
+                            } else {
+                                let input = g.input_buffer.clone();
+                                let recalled = if up {
+                                    g.prompt_history.older(&input)
+                                } else {
+                                    g.prompt_history.newer(&input)
+                                };
+                                if let Some(text) = recalled {
+                                    g.cursor_char_idx = text.chars().count();
+                                    g.input_buffer = text;
+                                    g.slash_menu_index = 0;
+                                    g.at_menu_index = 0;
                                 }
                             }
                         }

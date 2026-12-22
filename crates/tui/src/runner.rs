@@ -212,8 +212,14 @@ impl SessionRuntime {
         self.supervisor.todos()
     }
 
-    pub fn compact_summary(&self) -> String {
-        self.supervisor.compact_summary()
+    pub fn memory_digest(&self) -> Option<String> {
+        self.supervisor.memory_digest()
+    }
+
+    pub fn watch_parent_context(
+        &self,
+    ) -> tokio::sync::watch::Receiver<nca_runtime::supervisor::ParentContext> {
+        self.supervisor.watch_parent_context()
     }
 
     pub fn set_session_summary(&mut self, summary: Option<String>) {
@@ -234,10 +240,7 @@ impl SessionRuntime {
 
     /// Start a fresh session: save the current one, generate a new ID, clear messages.
     pub async fn new_session(&mut self) -> Result<(), String> {
-        self.supervisor.finish(EndReason::Completed).await;
-        self.supervisor.save().await?;
-        self.supervisor.reset_for_new_session();
-        Ok(())
+        self.supervisor.start_new_session().await
     }
 }
 

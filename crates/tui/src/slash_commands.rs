@@ -196,7 +196,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     command!(
         "sessions",
         "/sessions",
-        [],
+        ["/session"],
         "Switch session",
         Session,
         "ctrl+x l",
@@ -254,6 +254,15 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         "Clear transcript",
         System,
         "ctrl+l",
+        Always
+    ),
+    command!(
+        "mouse",
+        "/mouse",
+        [],
+        "Toggle mouse capture (off: drag to select text)",
+        System,
+        "",
         Always
     ),
     command!(

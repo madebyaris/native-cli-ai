@@ -177,6 +177,9 @@ impl std::fmt::Display for AgentProfile {
     }
 }
 
+/// Start of the notice shown when another session is picked.
+const SWITCH_HINT: &str = "To switch to that session,";
+
 /// Session state for REPL
 pub struct Repl {
     runtime: SessionRuntime,
@@ -213,10 +216,9 @@ impl Repl {
             if let Some(srx) = spawn_rx {
                 Some(nca_runtime::supervisor::spawn_subagent_consumer(
                     srx,
-                    self.runtime.session_id().to_string(),
+                    self.runtime.watch_parent_context(),
                     self.runtime.workspace_root().to_path_buf(),
                     self.runtime.config().clone(),
-                    self.runtime.messages().to_vec(),
                     event_tx,
                 ))
             } else {
@@ -617,6 +619,7 @@ impl Repl {
             "/models" => "/model",
             "/stats" | "/cost" | "/doctor" => "/status",
             "/settings" => "/config",
+            "/session" => "/sessions",
             other => other,
         };
 
@@ -652,7 +655,9 @@ impl Repl {
                     "  Ctrl+X A     Agent picker".into(),
                     "  Ctrl+X H     Help".into(),
                     "  Ctrl+X Q     Exit".into(),
-                    "  Ctrl+C       Cancel request".into(),
+                    "  Up / Down    Previous / next prompt".into(),
+                    "  PageUp/Down  Scroll the transcript".into(),
+                    "  Ctrl+C       Stop the turn or clear input; twice to exit".into(),
                     "  Ctrl+Shift+C Copy last assistant response".into(),
                     "  Ctrl+L       Clear screen".into(),
                     "  Ctrl+V       Paste image (TUI)".into(),
@@ -861,6 +866,21 @@ impl Repl {
             }
             "/clear" => {
                 out.clear_screen();
+            }
+            "/mouse" => {
+                if let ReplOutput::Tui(st) = &out
+                    && let Ok(mut g) = st.lock()
+                {
+                    g.mouse_capture = !g.mouse_capture;
+                    let text = if g.mouse_capture {
+                        "[mouse] capture on: wheel scrolls, Shift+drag selects"
+                    } else {
+                        "[mouse] capture off: drag selects text, PageUp/PageDown scroll"
+                    };
+                    g.replace_notice("[mouse]", text.into());
+                } else {
+                    out.println("[mouse] only applies to the full-screen interface");
+                }
             }
             "/copy" => {
                 let text = match &out {
@@ -1114,6 +1134,12 @@ impl Repl {
                             }
                         }
                     }
+                } else if let ["forget", key] = *rest.split_whitespace().collect::<Vec<_>>() {
+                    let store = MemoryStore::new(self.runtime.memory_store_path());
+                    match store.forget(key).await.map_err(anyhow::Error::msg)? {
+                        0 => out.println(&format!("no memory note or session matches {key}")),
+                        count => out.println(&format!("removed {count} memory note(s)")),
+                    }
                 } else {
                     self.runtime
                         .append_memory_note("note", Some(rest.to_string()))
@@ -1123,7 +1149,10 @@ impl Repl {
                 }
             }
             "/compact" => {
-                let summary = self.runtime.compact_summary();
+                let Some(summary) = self.runtime.memory_digest() else {
+                    out.println("nothing to summarize yet");
+                    return Ok(true);
+                };
                 self.runtime.set_session_summary(Some(summary.clone()));
                 self.runtime
                     .append_memory_note("session-summary", Some(summary.clone()))
@@ -1657,13 +1686,15 @@ impl Repl {
                 }
             },
             "/new" => {
-                let summary = self.runtime.compact_summary();
-                self.runtime.set_session_summary(Some(summary.clone()));
-                self.runtime
-                    .append_memory_note("session-summary", Some(summary))
-                    .await
-                    .map_err(anyhow::Error::msg)?;
-                self.runtime.save().await.map_err(anyhow::Error::msg)?;
+                // With auto-compaction on, ending the session writes the note itself.
+                if !self.runtime.config().memory.auto_compact_on_finish
+                    && let Some(digest) = self.runtime.memory_digest()
+                {
+                    self.runtime
+                        .append_memory_note("session-summary", Some(digest))
+                        .await
+                        .map_err(anyhow::Error::msg)?;
+                }
                 self.runtime.new_session().await.map_err(anyhow::Error::msg)?;
                 let new_id = self.runtime.session_id().to_string();
                 if let ReplOutput::Tui(st) = &out
@@ -1676,8 +1707,13 @@ impl Repl {
                     g.session_id = new_id.clone();
                     g.model = self.runtime.model().to_string();
                     g.input_tokens = 0;
+                    g.cached_input_tokens = 0;
+                    g.context_tokens = 0;
                     g.output_tokens = 0;
                     g.cost_usd = 0.0;
+                    g.set_todos(Vec::new());
+                    g.subagents.clear();
+                    g.context_report = None;
                     g.started = std::time::Instant::now();
                     g.mark_transcript_dirty();
                 }
@@ -1861,6 +1897,9 @@ impl Repl {
 
         let log_path = self.runtime.event_log_path();
         replay_event_log_into_state(&log_path, &tui_state).await;
+        if let Ok(mut g) = tui_state.lock() {
+            g.seed_prompt_history();
+        }
 
         // Populate the git branch name immediately so it appears on first render.
         let workspace = self.runtime.workspace_root().to_path_buf();
@@ -1895,10 +1934,9 @@ impl Repl {
             if let Some(srx) = spawn_rx {
                 Some(nca_runtime::supervisor::spawn_subagent_consumer(
                     srx,
-                    self.runtime.session_id().to_string(),
+                    self.runtime.watch_parent_context(),
                     self.runtime.workspace_root().to_path_buf(),
                     self.runtime.config().clone(),
-                    self.runtime.messages().to_vec(),
                     event_tx,
                 ))
             } else {
@@ -2297,19 +2335,19 @@ impl Repl {
                     let current = self.runtime.session_id().to_string();
                     if session_id == current {
                         if let Ok(mut g) = tui_state.lock() {
-                            g.blocks
-                                .push(DisplayBlock::System("Already on this session.".into()));
-                            g.mark_transcript_dirty();
+                            g.replace_notice(
+                                "Already on this session",
+                                "Already on this session.".into(),
+                            );
                         }
                     } else {
                         // Save current, then attempt resume
                         let _ = self.runtime.save().await;
                         if let Ok(mut g) = tui_state.lock() {
-                            g.blocks.push(DisplayBlock::System(format!(
-                                "Resuming session {} is not yet fully supported in-process. Please restart nca with: nca resume {session_id}",
-                                session_id
-                            )));
-                            g.mark_transcript_dirty();
+                            g.replace_notice(
+                                SWITCH_HINT,
+                                format!("{SWITCH_HINT} exit and run: nca resume {session_id}"),
+                            );
                         }
                     }
                 }

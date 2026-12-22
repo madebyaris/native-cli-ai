@@ -1045,10 +1045,9 @@ async fn run_one_shot(
         let spawn_task = runtime.take_spawn_rx().map(|spawn_rx| {
             nca_runtime::supervisor::spawn_subagent_consumer(
                 spawn_rx,
-                runtime.session_id().to_string(),
+                runtime.watch_parent_context(),
                 runtime.workspace_root().to_path_buf(),
                 config.clone(),
-                runtime.messages().to_vec(),
                 // Child progress (spawned, activity, finished) goes to the parent's stream.
                 runtime.event_tx(),
             )

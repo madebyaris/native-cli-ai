@@ -198,7 +198,10 @@ All slash commands, the command palette, autocomplete, and `/help` come from one
 | `Tab` | Complete an `@` path or `/` command. Otherwise cycle the agent profile. |
 | `F2` / `Shift+F2` | Cycle recent models. |
 | `Ctrl+L` | Clear the transcript. |
-| `Esc` / `Ctrl+C` | Cancel the current turn while busy. |
+| `Esc` | Cancel the current turn while busy. |
+| `Ctrl+C` | Cancel the turn or clear the input. Press twice to exit. |
+| `Up` / `Down` | Recall previous prompts. |
+| `PageUp` / `PageDown` | Scroll the transcript. |
 | `! <cmd>` | Run a shell command. |
 | `@ <path>` | Mention a file with fuzzy completion. |
 

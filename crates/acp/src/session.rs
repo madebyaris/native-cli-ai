@@ -310,7 +310,7 @@ impl SessionSlot {
     async fn install(&self, mut sup: Supervisor, start_event_id: u64) -> Result<(), String> {
         let event_log = sup.event_log_path();
         let event_tx = sup.event_tx();
-        let parent_messages = sup.agent().messages.clone();
+        let parent = sup.watch_parent_context();
         let config = self.config.lock().await.clone();
         let workspace = sup.workspace_root.clone();
 
@@ -320,14 +320,7 @@ impl SessionSlot {
             .ok_or_else(|| "session event channel already taken".to_string())?;
         let question_pending = handle.take_question_pending();
         if let Some(spawn_rx) = handle.take_spawn_rx() {
-            spawn_subagent_consumer(
-                spawn_rx,
-                self.id.clone(),
-                workspace.clone(),
-                config,
-                parent_messages,
-                event_tx,
-            );
+            spawn_subagent_consumer(spawn_rx, parent, workspace.clone(), config, event_tx);
         }
 
         *self.question_pending.lock().await = question_pending.clone();

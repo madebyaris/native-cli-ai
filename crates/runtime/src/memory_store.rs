@@ -70,4 +70,45 @@ impl MemoryStore {
         self.save(&state).await?;
         Ok(state)
     }
+
+    /// Delete the note with this id, or every note saved by the session with this id.
+    /// Returns how many were removed.
+    pub async fn forget(&self, key: &str) -> Result<usize, String> {
+        let mut state = self.load().await?;
+        let before = state.notes.len();
+        state
+            .notes
+            .retain(|note| note.id != key && note.title.as_deref() != Some(key));
+        let removed = before - state.notes.len();
+        if removed > 0 {
+            self.save(&state).await?;
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn forget_removes_by_note_id_or_session_id() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path().join("memory.json"));
+        for (id, session) in [("note-1", "s1"), ("note-2", "s1"), ("note-3", "s2")] {
+            let note = MemoryNote {
+                id: id.into(),
+                created_at: Utc::now(),
+                kind: "note".into(),
+                title: Some(session.into()),
+                content: "x".into(),
+            };
+            store.append_note(note, 10).await.expect("append");
+        }
+
+        assert_eq!(store.forget("s1").await, Ok(2));
+        assert_eq!(store.forget("note-3").await, Ok(1));
+        assert_eq!(store.forget("note-3").await, Ok(0));
+        assert!(store.load().await.expect("load").notes.is_empty());
+    }
 }

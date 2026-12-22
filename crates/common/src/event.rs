@@ -100,6 +100,9 @@ pub enum AgentEvent {
         output_tokens: u64,
         /// USD at each model's price. Zero when no price is known (shown as `n/a`).
         estimated_cost_usd: f64,
+        /// Prompt tokens of the latest request alone. Absent in older logs.
+        #[serde(default)]
+        context_tokens: u64,
     },
     Checkpoint {
         phase: String,

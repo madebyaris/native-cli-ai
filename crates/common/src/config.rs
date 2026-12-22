@@ -385,7 +385,15 @@ impl NcaConfig {
 
     /// Returns `true` if the first-run onboarding gate should be shown.
     /// Triggers when: onboarding not completed OR all API keys have been removed.
+    /// A hand-configured custom endpoint never triggers it: the picker cannot offer it.
     pub fn needs_onboarding(&self) -> bool {
+        let custom = &self.provider.custom;
+        if self.provider.default == ProviderKind::Custom
+            && !custom.base_url.trim().is_empty()
+            && custom.resolve_api_key().is_some()
+        {
+            return false;
+        }
         !self.ui.onboarding_completed || !self.provider.any_api_key_present()
     }
 }
@@ -2817,6 +2825,23 @@ model = "google/gemini-3.8-flash"
             serde_json::to_string(&config.redacted_for_display()).expect("serialize json");
         assert!(!toml_out.contains("cmd-secret-never-write"));
         assert!(!json_out.contains("cmd-secret-never-write"));
+    }
+
+    #[test]
+    fn needs_onboarding_false_for_a_configured_custom_endpoint() {
+        let mut config = config_without_env_keys();
+        config.provider.default = ProviderKind::Custom;
+        config.provider.custom.api_key = Some("gateway-key".into());
+        assert!(config.needs_onboarding(), "no base URL yet");
+
+        config.provider.custom.base_url = "http://localhost:8080".into();
+        assert!(!config.needs_onboarding());
+
+        config.provider.custom.api_key = None;
+        assert!(
+            config.needs_onboarding(),
+            "the provider cannot start without a key"
+        );
     }
 
     #[test]
