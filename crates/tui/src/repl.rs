@@ -1134,11 +1134,16 @@ impl Repl {
                             }
                         }
                     }
-                } else if let ["forget", key] = *rest.split_whitespace().collect::<Vec<_>>() {
-                    let store = MemoryStore::new(self.runtime.memory_store_path());
-                    match store.forget(key).await.map_err(anyhow::Error::msg)? {
-                        0 => out.println(&format!("no memory note or session matches {key}")),
-                        count => out.println(&format!("removed {count} memory note(s)")),
+                } else if rest.split_whitespace().next() == Some("forget") {
+                    let mut args = rest.split_whitespace().skip(1);
+                    if let (Some(key), None) = (args.next(), args.next()) {
+                        let store = MemoryStore::new(self.runtime.memory_store_path());
+                        match store.forget(key).await.map_err(anyhow::Error::msg)? {
+                            0 => out.println(&format!("no memory note or session matches {key}")),
+                            count => out.println(&format!("removed {count} memory note(s)")),
+                        }
+                    } else {
+                        out.println("usage: /memory forget <note-id|session-id>");
                     }
                 } else {
                     self.runtime

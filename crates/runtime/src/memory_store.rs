@@ -18,6 +18,9 @@ pub struct MemoryState {
     pub notes: Vec<MemoryNote>,
 }
 
+/// Serializes read-modify-write between the sessions and sub-agents of this process.
+static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub struct MemoryStore {
     path: PathBuf,
 }
@@ -61,11 +64,17 @@ impl MemoryStore {
         note: MemoryNote,
         max_notes: usize,
     ) -> Result<MemoryState, String> {
+        let _writing = WRITES.lock().await;
         let mut state = self.load().await?;
         state.notes.push(note);
-        if state.notes.len() > max_notes {
-            let drain = state.notes.len() - max_notes;
-            state.notes.drain(0..drain);
+        // Automatic summaries make room first; notes the user wrote are kept.
+        while state.notes.len() > max_notes {
+            let oldest = state
+                .notes
+                .iter()
+                .position(|note| note.kind == "session-summary")
+                .unwrap_or(0);
+            state.notes.remove(oldest);
         }
         self.save(&state).await?;
         Ok(state)
@@ -74,6 +83,7 @@ impl MemoryStore {
     /// Delete the note with this id, or every note saved by the session with this id.
     /// Returns how many were removed.
     pub async fn forget(&self, key: &str) -> Result<usize, String> {
+        let _writing = WRITES.lock().await;
         let mut state = self.load().await?;
         let before = state.notes.len();
         state
@@ -90,6 +100,30 @@ impl MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_full_store_drops_summaries_before_user_notes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path().join("memory.json"));
+        for (id, kind) in [
+            ("mine", "note"),
+            ("s1", "session-summary"),
+            ("s2", "session-summary"),
+        ] {
+            let note = MemoryNote {
+                id: id.into(),
+                created_at: Utc::now(),
+                kind: kind.into(),
+                title: None,
+                content: "x".into(),
+            };
+            store.append_note(note, 2).await.expect("append");
+        }
+
+        let state = store.load().await.expect("load");
+        let ids: Vec<_> = state.notes.iter().map(|note| note.id.as_str()).collect();
+        assert_eq!(ids, ["mine", "s2"]);
+    }
 
     #[tokio::test]
     async fn forget_removes_by_note_id_or_session_id() {

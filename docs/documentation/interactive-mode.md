@@ -81,9 +81,9 @@ Type `/` to access slash commands. In the TUI, this opens an inline autocomplete
 | `/help` | Show help with all commands and keyboard shortcuts |
 | `/status` | Display session status (ID, model, agent profile, permission mode) |
 | `/clear` | Clear the screen |
-| `/mouse` | Toggle mouse capture for this run |
+| `/mouse` | Toggle mouse capture for this run (TUI only) |
 | `/exit`, `/quit`, `/q` | Exit the session |
-| `/new` | Start a new session; the previous one is saved and can be resumed with `nca resume` |
+| `/new` | Start a new session; the previous one is saved and can be resumed with `nca resume <session-id>` |
 | `/export` | Export the current session to markdown |
 | `/stop` | Cancel the current agent turn |
 
@@ -127,7 +127,7 @@ Available agent profiles:
 | `/rename <name>` | Name this session so it is easy to find in session lists (`nca sessions` shows the name) |
 | `/todos` | Show the session todo list (sidebar also shows a compact view) |
 | `/thinking` | Toggle thinking/reasoning visibility |
-| `/sessions`, `/session` | List saved sessions; picking another shows the `nca resume` command to switch |
+| `/sessions`, `/session` | List saved sessions; picking another shows the `nca resume <session-id>` command to switch |
 | `/agents` | List child sub-agent sessions |
 | `/logs` | View session event log |
 | `/attach` | Attach to a session |
@@ -180,7 +180,7 @@ Available agent profiles:
 |----------|--------|
 | `Enter` | Send message |
 | `Esc` | Cancel current agent turn / close modal |
-| `Ctrl+C` | Stop the running turn, or clear the input when idle; press twice to exit |
+| `Ctrl+C` | TUI: stop the running turn, or clear the input when idle; press twice within two seconds to exit |
 | `Ctrl+L` | Clear screen |
 | `Ctrl+Q` | Exit |
 | `↑` / `↓` | Recall previous / next prompt |

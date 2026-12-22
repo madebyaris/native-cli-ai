@@ -199,7 +199,7 @@ All slash commands, the command palette, autocomplete, and `/help` come from one
 | `F2` / `Shift+F2` | Cycle recent models. |
 | `Ctrl+L` | Clear the transcript. |
 | `Esc` | Cancel the current turn while busy. |
-| `Ctrl+C` | Cancel the turn or clear the input. Press twice to exit. |
+| `Ctrl+C` | Cancel the turn or clear the input. Press twice within two seconds to exit. |
 | `Up` / `Down` | Recall previous prompts. |
 | `PageUp` / `PageDown` | Scroll the transcript. |
 | `! <cmd>` | Run a shell command. |

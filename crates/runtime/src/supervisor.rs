@@ -711,9 +711,11 @@ impl Supervisor {
                 .await;
         }
         self.refresh_session_summary();
-        if self.config.memory.auto_compact_on_finish {
+        if self.config.memory.auto_compact_on_finish
+            && let Some(digest) = self.memory_digest()
+        {
             let _ = self
-                .append_memory_note("session-summary", self.session_summary.clone())
+                .append_memory_note("session-summary", Some(digest))
                 .await;
         }
         self.run_session_hook(

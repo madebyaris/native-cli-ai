@@ -31,6 +31,20 @@ fn selection_summary(sel: &QuestionSelection, payload: &InteractiveQuestionPaylo
     }
 }
 
+/// Removes a question from the pending map however its wait ends.
+struct PendingQuestion<'a> {
+    pending: &'a Mutex<HashMap<String, oneshot::Sender<QuestionSelection>>>,
+    id: &'a str,
+}
+
+impl Drop for PendingQuestion<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(self.id);
+        }
+    }
+}
+
 /// Tool that blocks until the user answers via CLI or `AgentCommand::AnswerQuestion`.
 pub struct AskQuestionTool {
     event_tx: mpsc::Sender<AgentEvent>,
@@ -190,6 +204,11 @@ impl ToolExecutor for AskQuestionTool {
             let mut m = self.pending.lock().unwrap();
             m.insert(question_id.clone(), tx);
         }
+        // A cancelled run drops this future; the question must not stay pending.
+        let _pending = PendingQuestion {
+            pending: &self.pending,
+            id: &question_id,
+        };
 
         if self
             .event_tx
