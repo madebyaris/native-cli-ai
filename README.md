@@ -30,7 +30,7 @@
 - **Many providers:** MiniMax (default), Command Code, OpenAI, Anthropic, OpenRouter, Alibaba DashScope, and custom endpoints
 - **Built-in tools and MCP:** files, search, shell, web, questions, and MCP servers over stdio or HTTP
 - **Skills:** discovered from `AGENTS.md`, project folders, and user folders
-- **Desktop clients:** T3 Code, Zed, Termul, and any ACP v1 client
+- **Desktop clients:** T3 Code, Zed, [Troupe](https://usetroupe.dev/), and any ACP v1 client
 
 ## What's new in 0.70.0
 
