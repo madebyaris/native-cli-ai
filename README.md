@@ -53,8 +53,8 @@
 - **Styled replies** in the terminal: headings, tables, and highlighted code. Piped output stays plain, and the default log level is now `warn`.
 - **Memory keeps a short note** of each session instead of the transcript. Delete notes with `/memory forget <id>`.
 - **Token counts:** gateways that repeat usage are counted once, and the TUI shows the current context size next to the session totals.
-- The agent now answers from instructions and memory before it starts exploring.
-- Git commands that change a repository ignore an inherited `GIT_DIR`, so running `nca` or its tests from a git hook no longer writes to the wrong repository.
+- The agent is now told to answer from instructions and memory when they already cover the question, before exploring.
+- Sub-agent worktrees, the branch picker, skill installs, and autoresearch ignore an inherited `GIT_DIR`, so they no longer write to the wrong repository when `nca` runs from a git hook. Shell commands the agent runs still inherit it.
 
 <details>
 <summary>Earlier releases</summary>

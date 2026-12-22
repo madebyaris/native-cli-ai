@@ -2017,6 +2017,11 @@ pub async fn get_last_session_id(
     }
 }
 
+/// `NCA_HOME` is process-wide and tests run in parallel, so every test that resolves a path
+/// from it holds this lock.
+#[cfg(test)]
+static NCA_HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2025,10 +2030,6 @@ mod tests {
     use nca_common::message::{Message, Role};
     use nca_common::session::{SessionMeta, SessionState, SessionStatus};
     use std::fs;
-
-    /// Tests that point `NCA_HOME` at a temp dir hold this lock, because the
-    /// variable is process-wide and tests run in parallel.
-    static NCA_HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn write_session_for_test(
         workspace: &std::path::Path,
@@ -2411,8 +2412,17 @@ mod state_root_tests {
         config
     }
 
+    /// A private product home, so these tests neither race the others nor touch the real one.
+    async fn isolated_home() -> (tokio::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
+        let lock = NCA_HOME_LOCK.lock().await;
+        let home = tempfile::tempdir().expect("home");
+        unsafe { std::env::set_var("NCA_HOME", home.path()) };
+        (lock, home)
+    }
+
     #[tokio::test]
     async fn worktree_child_uses_its_worktree_for_tools_and_the_parent_for_state() {
+        let _home = isolated_home().await;
         let parent = tempfile::tempdir().expect("parent dir");
         let worktree = tempfile::tempdir().expect("worktree dir");
         let parent_root = parent.path().canonicalize().expect("canonical parent");
@@ -2448,6 +2458,7 @@ mod state_root_tests {
 
     #[tokio::test]
     async fn supervisor_without_state_root_keeps_state_in_its_workspace() {
+        let _home = isolated_home().await;
         let dir = tempfile::tempdir().expect("dir");
         let root = dir.path().canonicalize().expect("canonical root");
         let sup = Supervisor::create(SupervisorConfig {
@@ -2468,6 +2479,7 @@ mod state_root_tests {
 
     #[tokio::test]
     async fn save_keeps_child_sessions_recorded_on_disk() {
+        let _home = isolated_home().await;
         let dir = tempfile::tempdir().expect("dir");
         let root = dir.path().canonicalize().expect("canonical root");
         let sup = Supervisor::create(SupervisorConfig {
@@ -2501,6 +2513,7 @@ mod state_root_tests {
 
     #[tokio::test]
     async fn display_summary_is_plain_text_without_role_markers() {
+        let _home = isolated_home().await;
         let dir = tempfile::tempdir().expect("dir");
         let root = dir.path().canonicalize().expect("canonical root");
         let mut sup = Supervisor::create(SupervisorConfig {
