@@ -54,7 +54,14 @@ impl MemoryStore {
                 .map_err(|err| err.to_string())?;
         }
         let raw = serde_json::to_string_pretty(state).map_err(|err| err.to_string())?;
-        tokio::fs::write(&self.path, raw)
+        // Replace the file in one step, so a reader never sees it half written.
+        let staging = self
+            .path
+            .with_extension(format!("json.{}.tmp", std::process::id()));
+        tokio::fs::write(&staging, raw)
+            .await
+            .map_err(|err| err.to_string())?;
+        tokio::fs::rename(&staging, &self.path)
             .await
             .map_err(|err| err.to_string())
     }
