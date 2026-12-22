@@ -6,13 +6,13 @@
 
 <p align="center">
   <strong>Rust-native coding agent. Single binary. Terminal-first.</strong><br />
-  <sub>v0.69.0 — recommended answers for questions, and a fixed question form in desktop clients</sub>
+  <sub>v0.70.0 — a friendlier TUI, isolated sub-agents that commit their work, and readable terminal output</sub>
 </p>
 
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-0690">What's new</a> ·
+  <a href="#whats-new-in-0700">What's new</a> ·
   <a href="#commands">Commands</a> ·
   <a href="#providers">Providers</a> ·
   <a href="#documentation">Docs</a>
@@ -32,13 +32,37 @@
 - **Skills:** discovered from `AGENTS.md`, project folders, and user folders
 - **Desktop clients:** T3 Code, Zed, Termul, and any ACP v1 client
 
-## What's new in 0.69.0
+## What's new in 0.70.0
 
-- **Recommended answers.** When the agent asks a question, the option it recommends is marked **(recommend)** and pre-selected. Press Enter or run `/auto-answer` in the TUI to take it. This works in the TUI, the CLI, and ACP clients.
-- **Question form fixed in desktop clients.** ACP clients now get the options as a choice list, plus an optional field for a custom answer. Before this, they got a single free-text box and never showed the options ([#90](https://github.com/madebyaris/native-cli-ai/issues/90)). Clients without form support see the question and its options in the transcript.
+**TUI**
+
+- **Prompt history.** `Up` and `Down` recall previous prompts.
+- **Ctrl+C** stops the running turn or clears the input. Press it twice within two seconds to exit.
+- **`/mouse`** hands the mouse back to the terminal, so you can drag to select and copy.
+- **`/new` starts a real new session** with its own event log, socket, and todos. The old one stays resumable.
+- **Custom providers** that already have a base URL and key no longer see the onboarding screen.
+- Fixed a crash when closing the command palette.
+
+**Sub-agents**
+
+- Children in a git worktree now write inside it, read the project's memory, and commit their work on their own branch.
+- You see their progress live, and the parent session lists them.
+
+**Output, memory, and tokens**
+
+- **Styled replies** in the terminal: headings, tables, and highlighted code. Piped output stays plain, and the default log level is now `warn`.
+- **Memory keeps a short note** of each session instead of the transcript. Delete notes with `/memory forget <id>`.
+- **Token counts:** gateways that repeat usage are counted once, and the TUI shows the current context size next to the session totals.
+- The agent is now told to answer from instructions and memory when they already cover the question, before exploring.
+- Sub-agent worktrees, the branch picker, skill installs, and autoresearch ignore an inherited `GIT_DIR`, so they no longer write to the wrong repository when `nca` runs from a git hook. Shell commands the agent runs still inherit it.
 
 <details>
 <summary>Earlier releases</summary>
+
+### 0.69.0
+
+- **Recommended answers.** When the agent asks a question, the option it recommends is marked **(recommend)** and pre-selected. Press Enter or run `/auto-answer` in the TUI to take it. This works in the TUI, the CLI, and ACP clients.
+- **Question form fixed in desktop clients.** ACP clients now get the options as a choice list, plus an optional field for a custom answer. Before this, they got a single free-text box and never showed the options ([#90](https://github.com/madebyaris/native-cli-ai/issues/90)). Clients without form support see the question and its options in the transcript.
 
 ### 0.68.1
 
