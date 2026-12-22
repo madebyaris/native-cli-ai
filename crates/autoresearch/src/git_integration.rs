@@ -22,7 +22,7 @@ impl GitManager {
 
     /// Run a git command and return the output
     async fn run(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("git")
+        let output = Command::from(nca_common::git::command())
             .current_dir(&self.repo_path)
             .args(args)
             .output()
@@ -294,21 +294,21 @@ mod tests {
         let temp = TempDir::new()?;
 
         // Initialize git repo
-        Command::new("git")
+        Command::from(nca_common::git::command())
             .current_dir(temp.path())
             .args(["init"])
             .output()
             .await
             .expect("git init failed");
 
-        Command::new("git")
+        Command::from(nca_common::git::command())
             .current_dir(temp.path())
             .args(["config", "user.email", "test@test.com"])
             .output()
             .await
             .expect("git config failed");
 
-        Command::new("git")
+        Command::from(nca_common::git::command())
             .current_dir(temp.path())
             .args(["config", "user.name", "Test"])
             .output()
@@ -316,7 +316,7 @@ mod tests {
             .expect("git config failed");
 
         // Add an initial commit so HEAD is valid
-        Command::new("git")
+        Command::from(nca_common::git::command())
             .current_dir(temp.path())
             .args(["commit", "--allow-empty", "-m", "initial"])
             .output()

@@ -1,5 +1,6 @@
 pub mod config;
 pub mod event;
+pub mod git;
 pub mod message;
 pub mod model_caps;
 pub mod pricing;

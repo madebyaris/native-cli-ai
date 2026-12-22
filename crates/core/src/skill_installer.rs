@@ -160,7 +160,7 @@ pub fn skills_dir(global: bool, workspace_root: &Path) -> PathBuf {
 /// Returns the temp directory path.
 pub fn git_clone_to_temp(clone_url: &str) -> Result<tempfile::TempDir, String> {
     let tmp = tempfile::tempdir().map_err(|e| format!("failed to create temp dir: {e}"))?;
-    let status = std::process::Command::new("git")
+    let status = nca_common::git::command()
         .args([
             "clone",
             "--depth",
@@ -182,7 +182,7 @@ pub fn git_clone_to_temp(clone_url: &str) -> Result<tempfile::TempDir, String> {
 
 /// Get the HEAD commit hash of a git repo.
 pub fn git_head_commit(repo_path: &Path) -> Result<String, String> {
-    let output = std::process::Command::new("git")
+    let output = nca_common::git::command()
         .args(["-C", &repo_path.display().to_string(), "rev-parse", "HEAD"])
         .output()
         .map_err(|e| format!("failed to run git rev-parse: {e}"))?;

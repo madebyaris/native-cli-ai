@@ -3,7 +3,6 @@
 //! runs don't interfere with each other or the user's working tree.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Metadata about a worktree created for an agent run.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -39,7 +38,7 @@ impl WorktreeManager {
 
     /// Check if the workspace is a git repository.
     pub fn is_git_repo(&self) -> bool {
-        Command::new("git")
+        nca_common::git::command()
             .args(["rev-parse", "--git-dir"])
             .current_dir(&self.repo_root)
             .output()
@@ -49,7 +48,7 @@ impl WorktreeManager {
 
     /// Get the current branch name.
     pub fn current_branch(&self) -> Result<String, WorktreeError> {
-        let output = Command::new("git")
+        let output = nca_common::git::command()
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
             .current_dir(&self.repo_root)
             .output()
@@ -90,7 +89,7 @@ impl WorktreeManager {
             std::fs::create_dir_all(parent).map_err(|e| WorktreeError::Io(e.to_string()))?;
         }
 
-        let output = Command::new("git")
+        let output = nca_common::git::command()
             .args([
                 "worktree",
                 "add",
@@ -131,7 +130,7 @@ impl WorktreeManager {
             .join(session_id);
 
         if worktree_path.exists() {
-            let output = Command::new("git")
+            let output = nca_common::git::command()
                 .args([
                     "worktree",
                     "remove",
@@ -149,7 +148,7 @@ impl WorktreeManager {
 
         if delete_branch {
             let branch_name = format!("nca/{session_id}");
-            let _ = Command::new("git")
+            let _ = nca_common::git::command()
                 .args(["branch", "-D", &branch_name])
                 .current_dir(&self.repo_root)
                 .output();
@@ -190,7 +189,7 @@ impl WorktreeManager {
 
     /// Get changed files in a worktree relative to its base branch.
     pub fn changed_files(&self, worktree_path: &Path, base_branch: &str) -> Vec<ChangedFile> {
-        let output = Command::new("git")
+        let output = nca_common::git::command()
             .args(["diff", "--name-status", base_branch])
             .current_dir(worktree_path)
             .output();
@@ -221,7 +220,7 @@ impl WorktreeManager {
 
     /// Get the diff for a specific file in a worktree.
     pub fn file_diff(&self, worktree_path: &Path, base_branch: &str, file_path: &Path) -> String {
-        let output = Command::new("git")
+        let output = nca_common::git::command()
             .args(["diff", base_branch, "--", &file_path.display().to_string()])
             .current_dir(worktree_path)
             .output();
@@ -234,7 +233,7 @@ impl WorktreeManager {
 
     /// Get ahead/behind counts relative to base branch.
     pub fn ahead_behind(&self, worktree_path: &Path, base_branch: &str) -> (usize, usize) {
-        let output = Command::new("git")
+        let output = nca_common::git::command()
             .args([
                 "rev-list",
                 "--left-right",
@@ -264,7 +263,7 @@ impl WorktreeManager {
     ) -> Result<(), WorktreeError> {
         let branch_name = format!("nca/{session_id}");
 
-        let output = Command::new("git")
+        let output = nca_common::git::command()
             .args(["checkout", base_branch])
             .current_dir(&self.repo_root)
             .output()
@@ -276,7 +275,7 @@ impl WorktreeManager {
             ));
         }
 
-        let output = Command::new("git")
+        let output = nca_common::git::command()
             .args([
                 "merge",
                 "--no-ff",
@@ -299,7 +298,7 @@ impl WorktreeManager {
 
     /// Prune stale worktrees that no longer have active sessions.
     pub fn prune_stale(&self) {
-        let _ = Command::new("git")
+        let _ = nca_common::git::command()
             .args(["worktree", "prune"])
             .current_dir(&self.repo_root)
             .output();
@@ -339,7 +338,7 @@ impl std::fmt::Display for ChangeType {
 pub fn commit_worktree_changes(worktree: &Path, message: &str) -> Result<Option<String>, String> {
     const PATHSPEC: [&str; 3] = [".", ":(exclude).nca", ":(exclude).nca/**"];
     let git = |args: &[&str]| -> Result<std::process::Output, String> {
-        Command::new("git")
+        nca_common::git::command()
             .arg("-C")
             .arg(worktree)
             .args(args)
@@ -392,7 +391,7 @@ mod coordination_tests {
     use super::*;
 
     fn git_in(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = nca_common::git::command()
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -420,7 +419,7 @@ mod coordination_tests {
         let commit = commit.expect("a commit for the change");
         assert_eq!(commit.len(), 40, "full sha expected: {commit}");
 
-        let show = Command::new("git")
+        let show = nca_common::git::command()
             .arg("-C")
             .arg(repo)
             .args(["show", "--name-only", "--format=", "HEAD"])

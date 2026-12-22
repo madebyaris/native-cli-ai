@@ -7,7 +7,7 @@ use std::path::Path;
 /// Run a git command synchronously and return stdout.
 fn git_run(args: &[&str], cwd: Option<&Path>) -> Option<String> {
     let cwd = cwd?;
-    let output = std::process::Command::new("git")
+    let output = nca_common::git::command()
         .args(args)
         .current_dir(cwd)
         .output()
