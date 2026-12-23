@@ -1083,7 +1083,11 @@ Component management and styling...
         .unwrap();
 
         let first = SkillCatalog::discover(dir.path(), &[PathBuf::from(".nca/skills")]).unwrap();
-        assert_eq!(first[0].description.as_deref(), Some("first"));
+        let first_review = first
+            .iter()
+            .find(|skill| skill.command == "review")
+            .expect("review skill");
+        assert_eq!(first_review.description.as_deref(), Some("first"));
 
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(
@@ -1093,7 +1097,11 @@ Component management and styling...
         .unwrap();
 
         let second = SkillCatalog::discover(dir.path(), &[PathBuf::from(".nca/skills")]).unwrap();
-        assert_eq!(second[0].description.as_deref(), Some("second"));
+        let second_review = second
+            .iter()
+            .find(|skill| skill.command == "review")
+            .expect("review skill");
+        assert_eq!(second_review.description.as_deref(), Some("second"));
     }
 
     #[test]

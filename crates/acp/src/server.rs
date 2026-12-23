@@ -301,8 +301,11 @@ impl AcpServer {
             ));
         }
 
-        let config = self.config_for(&cwd).await;
-        let slot = {
+        let existing = self.sessions.lock().await.get(&session_id).cloned();
+        let slot = if let Some(slot) = existing {
+            slot
+        } else {
+            let config = self.config_for(&cwd).await;
             let mut sessions = self.sessions.lock().await;
             sessions
                 .entry(session_id.clone())
@@ -574,7 +577,9 @@ impl AcpServer {
         })
         .await
         {
-            Ok(Ok(_)) => {}
+            Ok(Ok(_)) => {
+                migrated.insert(cwd.to_path_buf());
+            }
             Ok(Err(error)) => {
                 tracing::warn!(error = %error, workspace = %cwd.display(), "workspace data migration skipped");
             }
@@ -582,7 +587,6 @@ impl AcpServer {
                 tracing::warn!(error = %error, workspace = %cwd.display(), "workspace migration task failed");
             }
         }
-        migrated.insert(cwd.to_path_buf());
     }
 }
 

@@ -203,10 +203,7 @@ fn open_lock_file(path: &Path) -> Result<fs::File, String> {
         loop {
             match options.open(path) {
                 Ok(file) => return Ok(file),
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::PermissionDenied
-                        || error.raw_os_error() == Some(32) =>
-                {
+                Err(error) if error.raw_os_error() == Some(32) => {
                     if start.elapsed() > std::time::Duration::from_secs(5) {
                         return Err(error.to_string());
                     }
