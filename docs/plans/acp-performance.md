@@ -38,7 +38,7 @@ The [fx vs nca benchmark](https://troupe-harness-bench.pages.dev/) (23 December 
 9. When reasoning uses up the output limit, ask once for a smaller step before failing.
 10. Keep the TUI out of ACP: a test checks that `nca-acp` and what it depends on never depend on `nca-tui`.
 
-11. Keep both ends of long command output, 16,000 characters in all, and save the captured output to a file the model can search.
+11. Keep both ends of long command output, 8,000 characters in all, and save the captured output to a file the model can search.
 
 ## Results on macOS
 

@@ -14,7 +14,7 @@ const HEAD_BYTES: usize = 1024 * 1024;
 const TAIL_BYTES: usize = 1024 * 1024;
 /// Longest command output, in characters, that reaches the model. It stays in the conversation,
 /// so every later request pays for it again.
-const MAX_MODEL_CHARS: usize = 16_000;
+const MAX_MODEL_CHARS: usize = 8_000;
 const SAVED_OUTPUT_PREFIX: &str = "nca-output-";
 /// How long a saved output is kept. Saving the next one removes those that are older.
 const SAVED_OUTPUT_AGE: Duration = Duration::from_secs(24 * 60 * 60);
