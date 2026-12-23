@@ -268,7 +268,7 @@ Execute a shell command in the workspace.
 - `command` (string, required) — The shell command to run
 - `timeout_secs` (int, optional, default: 120) — Command timeout in seconds
 
-**Behavior:** Runs `sh -c` in its own process group with no input. A failed command returns its exit status and its output. On a timeout or a cancelled turn, the command and the processes it started are killed. A process left in the background with `&` keeps running after the command ends.
+**Behavior:** Runs `sh -lc` in its own process group with no input. A failed command returns its exit status and its output. On a timeout or a cancelled turn, the command and the processes it started are killed. A process left in the background with `&` keeps running after the command ends.
 
 Output over 16,000 characters is shortened to its start and end. The full output is saved to an `nca-output-*.log` file in the system temporary folder, and the result names that file so the model can search it. The same limit applies to `run_validation`.
 
