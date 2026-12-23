@@ -1,8 +1,19 @@
 //! Shared plumbing for streamed provider responses: line splitting and delta batching.
 
+use futures_util::{Stream, StreamExt as _};
 use tokio::sync::mpsc::Sender;
 
 use super::StreamChunk;
+
+/// How long to wait for the end of a response after its last event.
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Read a finished response to its end, so its connection can serve the next request. A response
+/// dropped earlier closes the connection, and the next request pays for a new TLS handshake.
+pub(super) async fn drain(mut body: impl Stream + Unpin) {
+    let rest = async { while body.next().await.is_some() {} };
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, rest).await;
+}
 
 /// Splits a byte stream into lines.
 ///
@@ -120,6 +131,14 @@ mod tests {
         lines.push(b"\n");
         assert_eq!(lines.next_line().as_deref(), Some("data: next"));
         assert_eq!(lines.next_line(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_reads_to_the_end_but_does_not_wait_for_a_stalled_body() {
+        let mut body = futures_util::stream::iter([1, 2, 3]);
+        drain(&mut body).await;
+        assert_eq!(body.next().await, None);
+        drain(futures_util::stream::pending::<u8>()).await;
     }
 
     #[tokio::test]

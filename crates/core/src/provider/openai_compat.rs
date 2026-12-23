@@ -7,7 +7,7 @@ use nca_common::tool::{ToolCall, ToolDefinition};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use super::sse::{ChunkSender, LineBuffer};
+use super::sse::{ChunkSender, LineBuffer, drain};
 use super::{ChatOptions, ProviderError, StreamChunk};
 
 pub fn openai_request_body(
@@ -260,6 +260,8 @@ pub fn spawn_openai_stream_with_meta(
                         .await;
                     }
                     finish_openai_stream(&mut tx, &mut tool_calls, finish_reason).await;
+                    drop(tx);
+                    drain(byte_stream).await;
                     return;
                 }
 
