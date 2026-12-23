@@ -136,11 +136,79 @@ const OTHER_CHECK_PREFIXES: &[&str] = &[
     "mypy",
 ];
 
+/// Commands that only look at files. Running one after an edit does not test the edit.
+const INSPECTION_COMMANDS: &[&str] = &[
+    "awk", "cat", "cd", "cut", "diff", "du", "echo", "file", "find", "git", "grep", "head", "jq",
+    "ls", "nl", "printf", "pwd", "rg", "sed", "sort", "stat", "tail", "tee", "test", "tr", "tree",
+    "true", "uniq", "wc", "which", "[",
+];
+
+/// Whether a successful shell command line is enough to skip the reminder to verify an edit.
+///
+/// A line with a known check counts when that check decides the exit status. Otherwise running any
+/// program counts, such as `python3 build.py`: the model has seen what its change does, and asking
+/// again would send the whole conversation twice more.
+pub(crate) fn verifies_edit(command: &str) -> bool {
+    // `2>&1` and `&>` redirect output. Their `&` does not separate commands.
+    let steps = steps(&command.replace(">&", ">").replace("&>", ">"));
+    if steps.iter().any(|step| is_check(step)) {
+        return runs_validation(command);
+    }
+    steps
+        .iter()
+        .filter_map(|step| program(step).next())
+        .any(|name| !INSPECTION_COMMANDS.contains(&name))
+}
+
+/// Split a command line at its unquoted separators, leaving out heredoc bodies.
+fn steps(command: &str) -> Vec<String> {
+    let mut steps = vec![String::new()];
+    let mut heredoc: Option<String> = None;
+    let mut quote: Option<char> = None;
+    for line in command.lines() {
+        if let Some(end) = &heredoc {
+            if line.trim() == end {
+                heredoc = None;
+            }
+            continue;
+        }
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            let step = steps.last_mut().expect("starts with one step");
+            match (quote, c) {
+                (Some(open), _) if c == open => quote = None,
+                (Some(_), _) => {}
+                (None, '\'' | '"') => quote = Some(c),
+                (None, '\\') => {
+                    chars.next();
+                }
+                (None, ';' | '|' | '&' | '(' | ')') => steps.push(String::new()),
+                (None, _) => step.push(c),
+            }
+        }
+        if quote.is_none() {
+            heredoc = line.split_once("<<").and_then(|(_, rest)| {
+                let word = rest.trim_start_matches('-').split_whitespace().next()?;
+                Some(word.trim_matches(['\'', '"']).to_string())
+            });
+            steps.push(String::new());
+        }
+    }
+    steps
+}
+
+/// The words of one command, without the wrappers and variables in front of it.
+fn program(step: &str) -> impl Iterator<Item = &str> {
+    step.split_whitespace().skip_while(|word| {
+        matches!(*word, "time" | "env") || word.split_once('=').is_some_and(is_assignment)
+    })
+}
+
 /// Whether a shell command line succeeds only if a build, test, or lint command in it passed.
 ///
 /// The check has to decide the exit status of the whole line, so one that is piped into another
 /// command, followed by `||`, or followed by a separate statement does not count.
-pub(crate) fn runs_validation(command: &str) -> bool {
+fn runs_validation(command: &str) -> bool {
     let command = command.replace("2>&1", " ");
     let Some(last) = command
         .split(['\n', ';'])
@@ -153,12 +221,8 @@ pub(crate) fn runs_validation(command: &str) -> bool {
 }
 
 fn is_check(step: &str) -> bool {
-    let step = step
-        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
-        .split_whitespace()
-        .skip_while(|word| {
-            matches!(*word, "time" | "env") || word.split_once('=').is_some_and(is_assignment)
-        })
+    let step = step.trim_matches(|c: char| c.is_whitespace() || matches!(c, '(' | ')'));
+    let step = program(step)
         // A toolchain, as in `cargo +stable test`.
         .filter(|word| !word.starts_with('+'))
         .collect::<Vec<_>>()
@@ -179,6 +243,32 @@ fn is_assignment((name, _): (&str, &str)) -> bool {
 #[cfg(test)]
 mod allowlist_tests {
     use super::*;
+
+    #[test]
+    fn running_a_program_verifies_an_edit_but_looking_at_files_does_not() {
+        for command in [
+            "cargo test",
+            "python3 build.py | tail -1; echo \"exit ${PIPESTATUS[0]}\"",
+            "cd app && ./run.sh 2>&1 | tail -5",
+            "python3 - <<'EOF'\nimport routes\nEOF",
+            "cat > t.py <<EOF\nprint(1)\nEOF\npython3 t.py",
+            "python3 -c \"import json; json.load(open('a.json'))\"",
+        ] {
+            assert!(verifies_edit(command), "{command}");
+        }
+        for command in [
+            "",
+            "ls -a && git status --short",
+            "git diff 2>&1 | head -100",
+            "grep -E \"a|b;c\" src/x.py | wc -l",
+            "grep 'one\ntwo' x",
+            "cat > t.py <<'EOF'\nimport os\nEOF",
+            "cargo test 2>&1 | tail -20",
+            "cargo test || true",
+        ] {
+            assert!(!verifies_edit(command), "{command}");
+        }
+    }
 
     #[test]
     fn checks_are_found_in_shell_command_lines() {

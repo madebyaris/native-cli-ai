@@ -19,7 +19,7 @@ use crate::cost::{CostTracker, TokenUsage, price_for_provider};
 use crate::hooks::{HookEventKind, HookRunner};
 use crate::provider::{Provider, ProviderError, StreamChunk};
 use crate::tools::ToolRegistry;
-use crate::tools::run_validation::runs_validation;
+use crate::tools::run_validation::verifies_edit;
 
 /// Attempts per model request: the first try plus three retries.
 const MAX_PROVIDER_ATTEMPTS: u32 = 4;
@@ -527,7 +527,7 @@ impl AgentLoop {
                             && match call.name.as_str() {
                                 "run_validation" => true,
                                 "execute_bash" => {
-                                    runs_validation(call.input["command"].as_str().unwrap_or(""))
+                                    verifies_edit(call.input["command"].as_str().unwrap_or(""))
                                 }
                                 _ => false,
                             }
