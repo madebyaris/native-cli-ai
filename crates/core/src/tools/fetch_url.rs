@@ -1,5 +1,6 @@
 use nca_common::config::WebConfig;
 use nca_common::tool::{ToolCall, ToolDefinition, ToolResult};
+use reqwest::header::HeaderValue;
 use scraper::{Html, Selector};
 use std::time::Duration;
 
@@ -17,10 +18,13 @@ impl FetchUrlTool {
 
     async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
         let client = crate::provider::shared_client().map_err(|err| err.to_string())?;
+        // A setting that is not a valid header must not make every fetch fail.
+        let user_agent = HeaderValue::from_str(&self.config.user_agent)
+            .unwrap_or_else(|_| HeaderValue::from_static(crate::provider::NCA_USER_AGENT));
         client
             .get(url)
             .timeout(Duration::from_secs(self.config.timeout_secs))
-            .header(reqwest::header::USER_AGENT, self.config.user_agent.as_str())
+            .header(reqwest::header::USER_AGENT, user_agent)
             .send_trusted()
             .await
             .map_err(|err| err.to_string())

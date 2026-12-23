@@ -225,9 +225,17 @@ impl CommandCodeProvider {
         loop {
             let mut req = self.client.post_json(url, &body, extra_headers)?;
             if is_anthropic {
-                req = req
-                    .header("x-api-key", &self.api_key)
-                    .header("anthropic-version", "2023-06-01");
+                for (name, value) in [
+                    ("x-api-key", self.api_key.as_str()),
+                    ("anthropic-version", "2023-06-01"),
+                ] {
+                    let overridden = extra_headers
+                        .keys()
+                        .any(|extra| extra.eq_ignore_ascii_case(name));
+                    if !overridden {
+                        req = req.header(name, value);
+                    }
+                }
             }
 
             let response = req

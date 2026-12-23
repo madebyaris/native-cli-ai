@@ -5,6 +5,7 @@
 
 use nca_common::config::WebConfig;
 use nca_common::tool::{ToolCall, ToolDefinition, ToolResult};
+use reqwest::header::HeaderValue;
 use scraper::{ElementRef, Html, Selector};
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -51,7 +52,8 @@ impl WebSearchTool {
             .config
             .search_user_agent
             .as_deref()
-            .unwrap_or(DEFAULT_SEARCH_USER_AGENT);
+            .and_then(|agent| HeaderValue::from_str(agent).ok())
+            .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_SEARCH_USER_AGENT));
         let client = crate::provider::shared_client().map_err(|err| err.to_string())?;
         Ok(client
             .request(method, url)
