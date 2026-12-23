@@ -17,16 +17,24 @@ def linux_rss_kb(pid: int) -> int | None:
     return None
 
 
+def process_alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    rparen = state.rfind(")")
+    fields = state[rparen + 2 :].split()
+    return bool(fields) and fields[0] != "Z"
+
+
 def sample_rss_kb(pid: int, timeout_s: float = 2.0) -> int | None:
-    deadline = time.time() + timeout_s
+    deadline = time.monotonic() + timeout_s
     last = None
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         rss = linux_rss_kb(pid)
         if rss is not None:
             last = rss
-        time.sleep(0.01)
-        try:
-            Path(f"/proc/{pid}").stat()
-        except FileNotFoundError:
+        if not process_alive(pid):
             break
+        time.sleep(0.01)
     return last

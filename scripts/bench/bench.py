@@ -299,7 +299,17 @@ def acp_initialize_ms(nca: Path, env: dict[str, str], cwd: Path) -> float | None
     start = time.perf_counter()
     proc.stdin.write((json.dumps(req) + "\n").encode())
     proc.stdin.flush()
-    line = proc.stdout.readline()
+    line = b""
+    try:
+        import selectors
+
+        selector = selectors.DefaultSelector()
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        if selector.select(timeout):
+            line = proc.stdout.readline()
+        selector.close()
+    except Exception:
+        line = b""
     elapsed = (time.perf_counter() - start) * 1000.0
     proc.kill()
     proc.wait(timeout=5)
