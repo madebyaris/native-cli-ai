@@ -73,14 +73,13 @@ fn anthropic_catalog_cache() -> &'static Mutex<Option<AnthropicCatalogEntry>> {
 // --- OpenAI ---
 
 struct OpenAiCatalogEntry {
-    cache_key: String,
     fetched_at: Instant,
     value: Arc<serde_json::Value>,
 }
 
-fn openai_catalog_cache() -> &'static Mutex<Option<OpenAiCatalogEntry>> {
-    static CELL: OnceLock<Mutex<Option<OpenAiCatalogEntry>>> = OnceLock::new();
-    CELL.get_or_init(|| Mutex::new(None))
+fn openai_catalog_cache() -> &'static Mutex<BTreeMap<String, OpenAiCatalogEntry>> {
+    static CELL: OnceLock<Mutex<BTreeMap<String, OpenAiCatalogEntry>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 pub async fn resolve_model_limits(config: &NcaConfig, model: &str) -> ModelLimits {
@@ -497,11 +496,23 @@ fn openai_context_from_catalog(value: &serde_json::Value, model: &str) -> Option
         })
 }
 
-/// Held while the catalog is fetched, so lookups that run at the same time share one request. Holds
-/// the cache key and end of the last failed one: a lookup that waited for it fails with it, instead
-/// of waiting for the same timeout again.
-static OPENAI_CATALOG_FETCH: tokio::sync::Mutex<Option<(String, Instant)>> =
-    tokio::sync::Mutex::const_new(None);
+type CatalogFetchLock = Arc<tokio::sync::Mutex<Option<Instant>>>;
+
+/// One lock per catalog cache key, so simultaneous lookups for the same endpoint share one
+/// request without blocking unrelated providers. Holds the end of the last failed request for
+/// that key so a lookup that waited for it fails with it instead of waiting for the same timeout.
+fn openai_catalog_lock(cache_key: &str) -> CatalogFetchLock {
+    static CELL: OnceLock<Mutex<BTreeMap<String, CatalogFetchLock>>> = OnceLock::new();
+    let locks = CELL.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let Ok(mut guard) = locks.lock() else {
+        return Arc::new(tokio::sync::Mutex::new(None));
+    };
+    Arc::clone(
+        guard
+            .entry(cache_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+    )
+}
 
 async fn openai_catalog(
     client: &LookupClient,
@@ -510,34 +521,33 @@ async fn openai_catalog(
 ) -> Option<Arc<serde_json::Value>> {
     let asked = Instant::now();
     let cache_key = format!("openai|{}|{:x}", base, api_key_tag(api_key));
-    let mut last_failure = OPENAI_CATALOG_FETCH.lock().await;
+    let lock = openai_catalog_lock(&cache_key);
+    let mut last_failure = lock.lock().await;
     {
         let guard = openai_catalog_cache().lock().ok()?;
-        if let Some(entry) = guard.as_ref()
-            && entry.cache_key == cache_key
+        if let Some(entry) = guard.get(&cache_key)
             && !cache_stale(entry.fetched_at, catalog_cache_ttl())
         {
             tracing::debug!("openai models catalog cache hit");
             return Some(Arc::clone(&entry.value));
         }
     }
-    if last_failure
-        .as_ref()
-        .is_some_and(|(key, ended)| *key == cache_key && *ended >= asked)
-    {
+    if last_failure.is_some_and(|ended| ended >= asked) {
         return None;
     }
     let Some(value) = request_openai_catalog(client, base, api_key).await else {
-        *last_failure = Some((cache_key, Instant::now()));
+        *last_failure = Some(Instant::now());
         return None;
     };
     let value = Arc::new(value);
     if let Ok(mut guard) = openai_catalog_cache().lock() {
-        *guard = Some(OpenAiCatalogEntry {
+        guard.insert(
             cache_key,
-            fetched_at: Instant::now(),
-            value: Arc::clone(&value),
-        });
+            OpenAiCatalogEntry {
+                fetched_at: Instant::now(),
+                value: Arc::clone(&value),
+            },
+        );
     }
     Some(value)
 }
@@ -1081,10 +1091,11 @@ mod disk_cache_tests {
         assert_eq!(limits.context_window, 777_000);
     }
 
-    /// Serves every request with `status` and `body` after a pause, and counts the requests.
+    /// Serves every request with `status` and `body` after `delay`, and counts the requests.
     async fn model_list_server(
         status: &'static str,
         body: &'static str,
+        delay: Duration,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1099,7 +1110,7 @@ mod disk_cache_tests {
                 tokio::spawn(async move {
                     let mut buffer = [0u8; 4096];
                     let _ = socket.read(&mut buffer).await;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(delay).await;
                     let _ = socket
                         .write_all(
                             format!(
@@ -1126,7 +1137,7 @@ mod disk_cache_tests {
             ),
             ("500 Internal Server Error", "", false),
         ] {
-            let (base, requests) = model_list_server(status, body).await;
+            let (base, requests) = model_list_server(status, body, Duration::from_millis(50)).await;
             let (first, second) = tokio::join!(
                 openai_catalog(&client, &base, "k"),
                 openai_catalog(&client, &base, "k")
@@ -1134,6 +1145,29 @@ mod disk_cache_tests {
             assert_eq!((first.is_some(), second.is_some()), (found, found));
             assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn lookups_for_different_endpoints_do_not_block_each_other() {
+        let client = http_client().expect("client");
+        let body = r#"{"data":[{"id":"m","context_length":1000}]}"#;
+        let (slow_base, _) = model_list_server("200 OK", body, Duration::from_millis(400)).await;
+        let (fast_base, _) = model_list_server("200 OK", body, Duration::from_millis(10)).await;
+
+        let slow = tokio::spawn({
+            let client = http_client().expect("client");
+            async move { openai_catalog(&client, &slow_base, "k").await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let started = Instant::now();
+        let fast = openai_catalog(&client, &fast_base, "k").await;
+        assert!(fast.is_some());
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "fast endpoint waited on unrelated slow lookup: {:?}",
+            started.elapsed()
+        );
+        assert!(slow.await.expect("join").is_some());
     }
 
     #[test]
