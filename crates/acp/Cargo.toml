@@ -10,7 +10,8 @@ nca-common = { workspace = true }
 nca-core = { workspace = true }
 nca-runtime = { workspace = true }
 anyhow = { workspace = true }
-agent-client-protocol = { version = "3.6", features = ["stdio"] }
+agent-client-protocol = { version = "3.6", features = ["stdio", "unstable_protocol_v2", "unstable_session_fork"] }
+serde = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

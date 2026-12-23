@@ -68,6 +68,10 @@ pub struct SessionSlot {
     pub(crate) cx: ConnectionTo<Client>,
     elicitation: Arc<AtomicBool>,
     supports_compaction: bool,
+    /// Messages steered into the running turn. Shared with the agent loop so a
+    /// steer does not need the supervisor lock.
+    steer_queue: Mutex<Option<Arc<std::sync::Mutex<Vec<String>>>>>,
+    closed: AtomicBool,
 }
 
 impl SessionSlot {
@@ -99,6 +103,8 @@ impl SessionSlot {
             cx,
             elicitation,
             supports_compaction,
+            steer_queue: Mutex::new(None),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -343,8 +349,46 @@ impl SessionSlot {
         *self.flush_tx.lock().await = Some(flush_tx);
 
         *self.turn_cancel.lock().await = Some(sup.cancel_handle());
+        *self.steer_queue.lock().await = Some(sup.steer_queue());
         *self.supervisor.lock().await = Some(sup);
+        self.closed.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Inject `text` into the running turn. Returns false when no turn is active.
+    pub async fn steer(&self, text: &str) -> bool {
+        if !self.busy.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Some(queue) = self.steer_queue.lock().await.clone() else {
+            return false;
+        };
+        if let Ok(mut queue) = queue.lock() {
+            queue.push(text.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel any running turn, save, and drop the live supervisor. The session
+    /// stays on disk and can be resumed later.
+    pub async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cancel().await;
+        // Give the turn a moment to observe cancel and release the supervisor.
+        for _ in 0..50 {
+            if !self.busy.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.evict().await;
+        *self.steer_queue.lock().await = None;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     async fn event_log_path(&self) -> PathBuf {
@@ -655,7 +699,7 @@ async fn read_linked_file(path: &Path, cwd: &Path) -> String {
     )
 }
 
-async fn write_image(
+pub(crate) async fn write_image(
     data: &str,
     mime_type: &str,
     cwd: &Path,
@@ -794,7 +838,10 @@ impl PumpState {
 
     async fn handle(&mut self, event: AgentEvent) {
         self.log.push(&event);
-        if !matches!(event, AgentEvent::TokensStreamed { .. }) {
+        if !matches!(
+            event,
+            AgentEvent::TokensStreamed { .. } | AgentEvent::ReasoningStreamed { .. }
+        ) {
             self.log.write().await;
         }
         match event {
@@ -802,6 +849,21 @@ impl PumpState {
                 self.text.push_str(&delta);
                 self.saw_token = true;
                 if self.text.len() >= FLUSH_BYTES {
+                    self.flush();
+                    self.deadline = None;
+                    self.log.write().await;
+                } else if self.deadline.is_none() {
+                    self.deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
+                }
+            }
+            AgentEvent::ReasoningStreamed { delta } => {
+                // Flush any pending answer text first so thought chunks stay
+                // ordered ahead of the answer they precede.
+                if !self.text.is_empty() {
+                    self.flush();
+                }
+                self.thought.push_str(&delta);
+                if self.thought.len() >= FLUSH_BYTES {
                     self.flush();
                     self.deadline = None;
                     self.log.write().await;

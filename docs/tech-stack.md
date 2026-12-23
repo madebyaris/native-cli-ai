@@ -76,7 +76,7 @@ This document records every dependency choice, the rationale behind it, and the 
 
 | Crate | Version | Role |
 |-------|---------|------|
-| `agent-client-protocol` | 3.6.x (`stdio`) | ACP v1 server SDK: typed schema, JSON-RPC dispatch over stdin/stdout |
+| `agent-client-protocol` | 3.6.x (`stdio`, `unstable_protocol_v2`, `unstable_session_fork`) | ACP server SDK: v1 and v2 negotiation, typed schema, JSON-RPC dispatch over stdin/stdout |
 
 **Why the SDK**: `nca acp` is a protocol surface, not a place to hand-roll JSON-RPC. The SDK supplies the v1 request/notification types, the stdio transport, and the dispatch loop, so the crate only owns session lifecycle and `AgentEvent` → `session/update` translation. It is Rust-native and adds no JavaScript runtime.
 

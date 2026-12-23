@@ -5,14 +5,16 @@ use crate::options;
 use crate::session::{SessionSlot, TurnError};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, AvailableCommandsUpdate, CancelNotification, CurrentModeUpdate,
-    DeleteSessionRequest, DeleteSessionResponse, Implementation, InitializeRequest,
-    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-    LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, PromptCapabilities,
-    PromptRequest, PromptResponse, SessionCapabilities, SessionConfigOption,
-    SessionDeleteCapabilities, SessionId, SessionInfo, SessionListCapabilities,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+    AgentCapabilities, AvailableCommandsUpdate, CancelNotification, CloseSessionRequest,
+    CloseSessionResponse, CurrentModeUpdate, DeleteSessionRequest, DeleteSessionResponse,
+    ForkSessionRequest, ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
+    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, McpServer,
+    NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionCloseCapabilities,
+    SessionConfigOption, SessionDeleteCapabilities, SessionForkCapabilities, SessionId,
+    SessionInfo, SessionListCapabilities, SessionNotification, SessionResumeCapabilities,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    SetSessionModeRequest, SetSessionModeResponse,
 };
 use agent_client_protocol::{Client, ConnectionTo, Error, Responder};
 use nca_common::config::{NcaConfig, PermissionMode};
@@ -77,6 +79,14 @@ impl AcpServer {
 
     /// Config for one workspace: the workspace's own `.nca/config.toml` layered
     /// over the global file, with the command-line overrides re-applied.
+    pub(crate) fn config_for_workspace(&self, cwd: &Path) -> NcaConfig {
+        self.config_for(cwd)
+    }
+
+    pub(crate) fn safe_mode(&self) -> bool {
+        self.safe
+    }
+
     fn config_for(&self, cwd: &Path) -> NcaConfig {
         self.config_for_with_servers(cwd, &[])
     }
@@ -158,14 +168,20 @@ impl AcpServer {
             .session_capabilities(
                 SessionCapabilities::new()
                     .list(Some(SessionListCapabilities::new()))
-                    .delete(Some(SessionDeleteCapabilities::new())),
+                    .delete(Some(SessionDeleteCapabilities::new()))
+                    .resume(Some(SessionResumeCapabilities::new()))
+                    .close(Some(SessionCloseCapabilities::new()))
+                    .fork(Some(SessionForkCapabilities::new())),
             );
 
+        let mut meta = serde_json::Map::new();
+        meta.insert("steering".into(), serde_json::json!({ "supported": true }));
         let response = InitializeResponse::new(ProtocolVersion::V1)
             .agent_capabilities(capabilities)
             .agent_info(Some(
                 Implementation::new("nca", env!("CARGO_PKG_VERSION")).title("nca"),
-            ));
+            ))
+            .meta(meta);
         responder.respond(response)
     }
 
@@ -203,6 +219,9 @@ impl AcpServer {
         let Some(slot) = self.session(&request.session_id).await else {
             return responder.respond_with_internal_error("unknown session");
         };
+        if slot.is_closed() {
+            return responder.respond_with_internal_error("session is closed; resume it first");
+        }
         if slot
             .busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -471,6 +490,259 @@ impl AcpServer {
         Ok(slot)
     }
 
+    pub async fn resume_session(
+        &self,
+        request: ResumeSessionRequest,
+        responder: Responder<ResumeSessionResponse>,
+        cx: ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        let session_id = request.session_id.0.to_string();
+        if let Err(message) = reject_session_id(&session_id) {
+            return responder.respond_with_error(Error::invalid_params().data(message));
+        }
+        match self
+            .resume_without_replay(&session_id, &request.cwd, cx.clone(), &request.mcp_servers)
+            .await
+        {
+            Ok(()) => {
+                let slot = self.session(&request.session_id).await;
+                if let Some(slot) = &slot {
+                    slot.load_model_catalog(CATALOG_WAIT).await;
+                }
+                let (modes, config_options) = match &slot {
+                    Some(slot) => {
+                        let (_, _, mode) = slot.config_snapshot().await;
+                        (
+                            Some(options::session_modes(mode)),
+                            Some(slot.config_options().await),
+                        )
+                    }
+                    None => (None, None),
+                };
+                let mut response = ResumeSessionResponse::new();
+                if let Some(modes) = modes {
+                    response = response.modes(modes);
+                }
+                if let Some(config_options) = config_options {
+                    response = response.config_options(config_options);
+                }
+                responder.respond(response)?;
+                if let Some(slot) = slot {
+                    send_available_commands(&cx, &slot.id);
+                    slot.refresh_model_catalog();
+                }
+                Ok(())
+            }
+            Err(message) => responder.respond_with_internal_error(message),
+        }
+    }
+
+    pub async fn close_session(
+        &self,
+        request: CloseSessionRequest,
+        responder: Responder<CloseSessionResponse>,
+    ) -> Result<(), Error> {
+        let id = request.session_id.0.to_string();
+        if let Err(message) = reject_session_id(&id) {
+            return responder.respond_with_error(Error::invalid_params().data(message));
+        }
+        if let Some(slot) = self.sessions.lock().await.remove(&id) {
+            slot.close().await;
+            self.known_sessions
+                .lock()
+                .await
+                .insert(id, slot.cwd.clone());
+        }
+        responder.respond(CloseSessionResponse::new())
+    }
+
+    pub async fn fork_session(
+        &self,
+        request: ForkSessionRequest,
+        responder: Responder<ForkSessionResponse>,
+        cx: ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        match self.fork(&request, cx.clone()).await {
+            Ok(slot) => {
+                let (_, _, mode) = slot.config_snapshot().await;
+                slot.load_model_catalog(CATALOG_WAIT).await;
+                let response = ForkSessionResponse::new(slot.id.clone())
+                    .modes(options::session_modes(mode))
+                    .config_options(slot.config_options().await);
+                responder.respond(response)?;
+                send_available_commands(&cx, &slot.id);
+                slot.refresh_model_catalog();
+                Ok(())
+            }
+            Err(message) => responder.respond_with_internal_error(message),
+        }
+    }
+
+    pub async fn steer_session(
+        &self,
+        request: crate::steer::SteerRequest,
+        responder: Responder<crate::steer::SteerResponse>,
+        cx: ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        let Some(slot) = self.session_by_id(&request.session_id).await else {
+            return responder.respond(crate::steer::SteerResponse::failed("unknown session"));
+        };
+        let text = request.prompt_text();
+        if text.trim().is_empty() {
+            return responder.respond(crate::steer::SteerResponse::failed("empty steer"));
+        }
+        if slot.steer(&text).await {
+            return responder.respond(crate::steer::SteerResponse::injected());
+        }
+        if request.idle_requires_prompt() {
+            return responder.respond(crate::steer::SteerResponse::prompt_required());
+        }
+        // Idle session: start a new turn with the steer text.
+        if slot
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            if slot.steer(&text).await {
+                return responder.respond(crate::steer::SteerResponse::injected());
+            }
+            return responder.respond(crate::steer::SteerResponse::failed("session is busy"));
+        }
+        slot.touch();
+        let slot_for_turn = slot.clone();
+        cx.spawn(async move {
+            let blocks = vec![agent_client_protocol::schema::v1::ContentBlock::from(text)];
+            let _ = slot_for_turn.run_prompt(blocks).await;
+            slot_for_turn.busy.store(false, Ordering::SeqCst);
+            Ok(())
+        })?;
+        responder.respond(crate::steer::SteerResponse::started())
+    }
+
+    async fn resume_without_replay(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        cx: ConnectionTo<Client>,
+        mcp_servers: &[McpServer],
+    ) -> Result<(), String> {
+        let cwd = canonicalize(cwd)?;
+        let store = self.store(&cwd);
+        let state = store
+            .load(session_id)
+            .await
+            .map_err(|e| format!("cannot load session {session_id}: {e}"))?;
+        if canonicalize(&state.meta.workspace)? != cwd {
+            return Err(format!(
+                "session {session_id} belongs to {}, not {}",
+                state.meta.workspace.display(),
+                cwd.display()
+            ));
+        }
+        let slot = {
+            let mut sessions = self.sessions.lock().await;
+            sessions
+                .entry(session_id.to_string())
+                .or_insert_with(|| {
+                    let config = self.config_for_with_servers(&cwd, mcp_servers);
+                    SessionSlot::new(
+                        session_id.to_string(),
+                        cwd.clone(),
+                        config,
+                        self.safe,
+                        cx.clone(),
+                        self.elicitation.clone(),
+                        self.supports_compaction.load(Ordering::SeqCst),
+                    )
+                })
+                .clone()
+        };
+        self.known_sessions
+            .lock()
+            .await
+            .insert(session_id.to_string(), cwd);
+        let start_id = last_event_id_for(&slot).await;
+        slot.resume_existing(start_id).await?;
+        slot.touch();
+        self.enforce_capacity(&slot.id).await;
+        Ok(())
+    }
+
+    async fn fork(
+        &self,
+        request: &ForkSessionRequest,
+        cx: ConnectionTo<Client>,
+    ) -> Result<Arc<SessionSlot>, String> {
+        let cwd = canonicalize(&request.cwd)?;
+        let source_id = request.session_id.0.to_string();
+        reject_session_id(&source_id)?;
+        if let Some(source) = self.session(&request.session_id).await {
+            if source.busy.load(Ordering::SeqCst) {
+                return Err("cannot fork a session while a prompt is running".into());
+            }
+            source.ensure_supervisor().await?;
+            let guard = source.supervisor.lock().await;
+            if let Some(sup) = guard.as_ref() {
+                sup.save().await?;
+            }
+        }
+        let store = self.store(&cwd);
+        let mut state = store
+            .load(&source_id)
+            .await
+            .map_err(|e| format!("cannot load session {source_id}: {e}"))?;
+        if canonicalize(&state.meta.workspace)? != cwd {
+            return Err(format!(
+                "session {source_id} belongs to {}, not {}",
+                state.meta.workspace.display(),
+                cwd.display()
+            ));
+        }
+        let new_id = new_session_id();
+        state.meta.id = new_id.clone();
+        state.meta.parent_session_id = Some(source_id.clone());
+        state.meta.child_session_ids.clear();
+        state.meta.created_at = chrono::Utc::now();
+        state.meta.updated_at = state.meta.created_at;
+        store
+            .save(&state)
+            .await
+            .map_err(|e| format!("cannot save forked session: {e}"))?;
+        let source_log = store
+            .sessions_dir()
+            .join(format!("{source_id}.events.jsonl"));
+        let dest_log = store.sessions_dir().join(format!("{new_id}.events.jsonl"));
+        if source_log.exists() {
+            tokio::fs::copy(&source_log, &dest_log)
+                .await
+                .map_err(|e| format!("cannot copy session history: {e}"))?;
+        }
+        let config = self.config_for_with_servers(&cwd, &request.mcp_servers);
+        let slot = SessionSlot::new(
+            new_id.clone(),
+            cwd.clone(),
+            config,
+            self.safe,
+            cx,
+            self.elicitation.clone(),
+            self.supports_compaction.load(Ordering::SeqCst),
+        );
+        let start_id = last_event_id_for(&slot).await;
+        slot.resume_existing(start_id).await?;
+        slot.touch();
+        self.sessions
+            .lock()
+            .await
+            .insert(new_id.clone(), slot.clone());
+        self.known_sessions.lock().await.insert(new_id, cwd);
+        self.enforce_capacity(&slot.id).await;
+        Ok(slot)
+    }
+
+    async fn session_by_id(&self, id: &str) -> Option<Arc<SessionSlot>> {
+        self.sessions.lock().await.get(id).cloned()
+    }
+
     /// Remove a session from disk and from the live registry. The client must
     /// call `session/list` first so the server knows the workspace.
     pub async fn delete_session(
@@ -479,6 +751,9 @@ impl AcpServer {
         responder: Responder<DeleteSessionResponse>,
     ) -> Result<(), Error> {
         let id = request.session_id.0.to_string();
+        if let Err(message) = reject_session_id(&id) {
+            return responder.respond_with_error(Error::invalid_params().data(message));
+        }
         if let Some(slot) = self.session(&request.session_id).await
             && slot.busy.load(Ordering::SeqCst)
         {
@@ -575,7 +850,7 @@ fn send_available_commands(cx: &ConnectionTo<Client>, session_id: &str) {
 /// session first, look through the per-workspace session folders under the
 /// product home. Custom absolute history dirs are not covered; those clients
 /// must list first.
-fn find_session_workspace(session_id: &str) -> Option<PathBuf> {
+pub(crate) fn find_session_workspace(session_id: &str) -> Option<PathBuf> {
     let home = nca_common::config::nca_product_home()?;
     let entries = std::fs::read_dir(home.join("workspaces")).ok()?;
     for entry in entries.flatten() {
@@ -592,6 +867,26 @@ fn find_session_workspace(session_id: &str) -> Option<PathBuf> {
         return Some(state.meta.workspace);
     }
     None
+}
+
+async fn last_event_id_for(slot: &SessionSlot) -> u64 {
+    let path = {
+        let config = slot.config_snapshot().await.0;
+        nca_common::config::resolve_sessions_dir(&config, &slot.cwd)
+            .join(format!("{}.events.jsonl", slot.id))
+    };
+    let Ok(text) = tokio::fs::read_to_string(path).await else {
+        return 0;
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<nca_common::event::EventEnvelope>(line).ok())
+        .map(|envelope| envelope.id)
+        .max()
+        .unwrap_or(0)
+}
+
+fn reject_session_id(session_id: &str) -> Result<(), String> {
+    nca_runtime::session_store::validate_session_id(session_id).map_err(|error| error.to_string())
 }
 
 fn new_session_id() -> String {

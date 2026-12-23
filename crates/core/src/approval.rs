@@ -1,5 +1,6 @@
 use nca_common::config::{PermissionConfig, PermissionMode};
 use nca_common::tool::{PermissionTier, ToolCall};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Result of an approval prompt.
@@ -272,6 +273,7 @@ pub struct ApprovalPolicy {
     handler: Option<Arc<dyn ApprovalHandler>>,
     fail_on_ask: bool,
     pub session_allow: Vec<String>,
+    workspace_root: Option<PathBuf>,
 }
 
 impl ApprovalPolicy {
@@ -281,7 +283,14 @@ impl ApprovalPolicy {
             handler: None,
             fail_on_ask: false,
             session_allow: Vec::new(),
+            workspace_root: None,
         }
+    }
+
+    /// Workspace used by ask-mode shell checks. Paths outside it must prompt.
+    pub fn with_workspace(mut self, workspace_root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(workspace_root.into());
+        self
     }
 
     /// Add a pattern to the session-scoped allow list. Skips duplicates.
@@ -373,10 +382,20 @@ impl ApprovalPolicy {
         // Tools that are safe unless their input says otherwise: a shell
         // command is asked about only when it looks dangerous, and listing an
         // app's UI only reads it. Validation commands are already allowlisted.
+        let command = input_field(description, "command");
         let safe_by_input = match tool_name {
             "run_validation" => true,
-            "execute_bash" => input_field(description, "command")
-                .is_some_and(|command| dangerous_command_reason(&command).is_none()),
+            "execute_bash" => command.as_ref().is_some_and(|command| {
+                if self.config.mode == PermissionMode::Default {
+                    crate::ask_shell::ask_mode_shell_block_reason(
+                        command,
+                        self.workspace_root.as_deref(),
+                    )
+                    .is_none()
+                } else {
+                    dangerous_command_reason(command).is_none()
+                }
+            }),
             "app_input" => input_field(description, "action").as_deref() == Some("list"),
             _ => false,
         };
@@ -389,9 +408,11 @@ impl ApprovalPolicy {
                     PermissionTier::Denied
                 }
             }
-            // Default and AcceptEdits: allow reads, file/dir edits, and shell
-            // commands that are not dangerous; ask for dangerous commands,
-            // deletes, GUI control, screen capture, and unknown (MCP) tools.
+            // Ask (`default`): reads, file/dir edits, and verified read-only
+            // shell commands inside the workspace. Writes, interpreters,
+            // redirects, and outside-workspace paths ask.
+            // AcceptEdits: same file edits, plus shell commands that are not
+            // classified as dangerous.
             PermissionMode::Default | PermissionMode::AcceptEdits => {
                 if destructive {
                     PermissionTier::Ask
@@ -673,7 +694,12 @@ mod tests {
             PermissionTier::Allowed
         );
         assert_eq!(
-            policy.check("execute_bash", r#"{"command":"pwd"}"#),
+            ApprovalPolicy::new(PermissionConfig {
+                mode: PermissionMode::Default,
+                ..Default::default()
+            })
+            .with_workspace(std::env::temp_dir())
+            .check("execute_bash", r#"{"command":"pwd"}"#),
             PermissionTier::Allowed
         );
         assert_eq!(
@@ -768,11 +794,30 @@ mod tests {
 
     #[test]
     fn default_mode_asks_only_for_dangerous_shell_commands() {
-        let policy = ApprovalPolicy::new(PermissionConfig::default());
+        let policy =
+            ApprovalPolicy::new(PermissionConfig::default()).with_workspace(std::env::temp_dir());
         let check = |tool: &str, input: serde_json::Value| policy.check(tool, &input.to_string());
         assert_eq!(
-            check("execute_bash", serde_json::json!({"command": "cargo test"})),
+            check("execute_bash", serde_json::json!({"command": "pwd"})),
             PermissionTier::Allowed
+        );
+        assert_eq!(
+            check("execute_bash", serde_json::json!({"command": "cargo test"})),
+            PermissionTier::Ask
+        );
+        assert_eq!(
+            check(
+                "execute_bash",
+                serde_json::json!({"command": "echo hi > out.txt"})
+            ),
+            PermissionTier::Ask
+        );
+        assert_eq!(
+            check(
+                "execute_bash",
+                serde_json::json!({"command": "python3 -c 'print(1)'"})
+            ),
+            PermissionTier::Ask
         );
         assert_eq!(
             check(

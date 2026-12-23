@@ -186,6 +186,8 @@ pub struct AgentLoop {
     price_overrides: BTreeMap<String, ModelPricing>,
     /// Active provider kind for provider-specific pricing (e.g. Command Code).
     provider_kind: Option<nca_common::config::ProviderKind>,
+    /// User messages injected into a running turn (ACP steering).
+    steer_queue: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl AgentLoop {
@@ -220,6 +222,32 @@ impl AgentLoop {
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
             price_overrides: BTreeMap::new(),
             provider_kind: None,
+            steer_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Shared queue the ACP layer writes while a turn is running.
+    pub fn steer_queue(&self) -> Arc<std::sync::Mutex<Vec<String>>> {
+        self.steer_queue.clone()
+    }
+
+    fn take_steers(&mut self) -> Vec<String> {
+        self.steer_queue
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+
+    fn has_pending_steers(&self) -> bool {
+        self.steer_queue
+            .lock()
+            .map(|queue| !queue.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn clear_steers(&self) {
+        if let Ok(mut queue) = self.steer_queue.lock() {
+            queue.clear();
         }
     }
 
@@ -339,6 +367,7 @@ impl AgentLoop {
 
         let final_text = loop {
             if self.is_cancelled() {
+                self.clear_steers();
                 self.emit(AgentEvent::Error {
                     message: "Run cancelled".into(),
                 })
@@ -348,6 +377,16 @@ impl AgentLoop {
             turn += 1;
             if turn > self.max_turns {
                 break self.wrap_up_turn_budget(workspace_root, turn).await?;
+            }
+
+            for steer in self.take_steers() {
+                let preview = steer.clone();
+                self.messages.push(Message::user(steer));
+                self.emit(AgentEvent::MessageReceived {
+                    role: "user".into(),
+                    content: preview,
+                })
+                .await;
             }
 
             self.emit(AgentEvent::BusyStateChanged {
@@ -456,6 +495,11 @@ impl AgentLoop {
                     content: model_turn.text.clone(),
                 })
                 .await;
+                // A steer that arrived during this final model call belongs to
+                // this turn. Continue so the next iteration applies it.
+                if self.has_pending_steers() {
+                    continue;
+                }
                 break model_turn.text;
             }
 
@@ -655,6 +699,7 @@ impl AgentLoop {
             .await;
         }
 
+        self.clear_steers();
         self.emit(AgentEvent::BusyStateChanged {
             state: BusyState::Idle,
         })
@@ -841,7 +886,10 @@ impl AgentLoop {
                     out.text.push_str(&delta);
                     self.emit(AgentEvent::TokensStreamed { delta }).await;
                 }
-                StreamChunk::ReasoningDelta(delta) => out.reasoning.push_str(&delta),
+                StreamChunk::ReasoningDelta(delta) => {
+                    out.reasoning.push_str(&delta);
+                    self.emit(AgentEvent::ReasoningStreamed { delta }).await;
+                }
                 StreamChunk::ToolUse(call) => {
                     self.emit(AgentEvent::ToolCallStarted {
                         call_id: call.id.clone(),
@@ -1778,6 +1826,59 @@ mod loop_tests {
             .find(|m| m.role == Role::Assistant && m.tool_calls.is_some())
             .expect("assistant tool-call message");
         assert_eq!(replayed.reasoning_content.as_deref(), Some("plan it"));
+    }
+
+    #[tokio::test]
+    async fn reasoning_deltas_are_emitted_as_they_arrive() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = ScriptedProvider {
+            script: Mutex::new(
+                vec![Ok(vec![
+                    StreamChunk::ReasoningDelta("step ".into()),
+                    StreamChunk::ReasoningDelta("one".into()),
+                    StreamChunk::TextDelta("answer".into()),
+                    StreamChunk::Done,
+                ])]
+                .into(),
+            ),
+            requests,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut agent = AgentLoop::new(
+            Box::new(provider),
+            ToolRegistry::new(),
+            ApprovalPolicy::new(PermissionConfig {
+                mode: PermissionMode::BypassPermissions,
+                ..Default::default()
+            }),
+            "test-model".into(),
+            tx,
+            4,
+            20,
+            0,
+            None,
+        );
+        agent.retry_base_delay = Duration::from_millis(1);
+        agent
+            .run_turn("go", Path::new("."), &[])
+            .await
+            .expect("turn");
+        drop(agent);
+
+        let mut reasoning = Vec::new();
+        let mut saw_text = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::ReasoningStreamed { delta } => {
+                    assert!(!saw_text, "reasoning must stream before the answer");
+                    reasoning.push(delta);
+                }
+                AgentEvent::TokensStreamed { .. } => saw_text = true,
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, ["step ", "one"]);
+        assert!(saw_text);
     }
 
     #[tokio::test]

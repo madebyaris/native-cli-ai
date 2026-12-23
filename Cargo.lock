@@ -2220,6 +2220,7 @@ dependencies = [
  "nca-common",
  "nca-core",
  "nca-runtime",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

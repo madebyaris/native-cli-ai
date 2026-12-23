@@ -35,15 +35,10 @@ pub fn model_accepts_native_images(kind: ProviderKind, model: &str) -> bool {
                 || m.contains("vision")
                 || m.contains("qwen-vl")
         }
-        ProviderKind::Custom => {
-            m.contains("gpt-4o")
-                || m.contains("gpt-4-turbo")
-                || m.contains("gpt-5")
-                || m.contains("claude-3")
-                || m.contains("claude-4")
-                || m.contains("gemini")
-                || m.contains("vision")
-        }
+        // Custom endpoints speak OpenAI- or Anthropic-compatible wire formats
+        // that already carry image blocks. The model id is user-defined, so a
+        // built-in name heuristic would drop images the provider can accept.
+        ProviderKind::Custom => !m.is_empty(),
         ProviderKind::Alibaba => m.contains("vl") || m.contains("vision"),
         ProviderKind::CommandCode => {
             m.contains("claude-3")
@@ -84,5 +79,18 @@ mod tests {
             ProviderKind::OpenAi,
             "gpt-3.5-turbo"
         ));
+    }
+
+    #[test]
+    fn custom_provider_accepts_images_for_any_model_id() {
+        assert!(model_accepts_native_images(
+            ProviderKind::Custom,
+            "acp-test-model"
+        ));
+        assert!(model_accepts_native_images(
+            ProviderKind::Custom,
+            "my-local-gateway"
+        ));
+        assert!(!model_accepts_native_images(ProviderKind::Custom, ""));
     }
 }
