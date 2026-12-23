@@ -497,25 +497,56 @@ fn openai_context_from_catalog(value: &serde_json::Value, model: &str) -> Option
         })
 }
 
-async fn fetch_openai_context(
+/// Held while the catalog is fetched, so lookups that run at the same time share one request. Holds
+/// the cache key and end of the last failed one: a lookup that waited for it fails with it, instead
+/// of waiting for the same timeout again.
+static OPENAI_CATALOG_FETCH: tokio::sync::Mutex<Option<(String, Instant)>> =
+    tokio::sync::Mutex::const_new(None);
+
+async fn openai_catalog(
     client: &LookupClient,
     base: &str,
     api_key: &str,
-    model: &str,
-) -> Option<usize> {
-    let ttl = catalog_cache_ttl();
+) -> Option<Arc<serde_json::Value>> {
+    let asked = Instant::now();
     let cache_key = format!("openai|{}|{:x}", base, api_key_tag(api_key));
+    let mut last_failure = OPENAI_CATALOG_FETCH.lock().await;
     {
         let guard = openai_catalog_cache().lock().ok()?;
         if let Some(entry) = guard.as_ref()
             && entry.cache_key == cache_key
-            && !cache_stale(entry.fetched_at, ttl)
+            && !cache_stale(entry.fetched_at, catalog_cache_ttl())
         {
             tracing::debug!("openai models catalog cache hit");
-            return openai_context_from_catalog(entry.value.as_ref(), model);
+            return Some(Arc::clone(&entry.value));
         }
     }
+    if last_failure
+        .as_ref()
+        .is_some_and(|(key, ended)| *key == cache_key && *ended >= asked)
+    {
+        return None;
+    }
+    let Some(value) = request_openai_catalog(client, base, api_key).await else {
+        *last_failure = Some((cache_key, Instant::now()));
+        return None;
+    };
+    let value = Arc::new(value);
+    if let Ok(mut guard) = openai_catalog_cache().lock() {
+        *guard = Some(OpenAiCatalogEntry {
+            cache_key,
+            fetched_at: Instant::now(),
+            value: Arc::clone(&value),
+        });
+    }
+    Some(value)
+}
 
+async fn request_openai_catalog(
+    client: &LookupClient,
+    base: &str,
+    api_key: &str,
+) -> Option<serde_json::Value> {
     let url = format!("{base}/v1/models");
     let resp = client
         .get(&url)
@@ -527,18 +558,17 @@ async fn fetch_openai_context(
         tracing::debug!(status = %resp.status(), url = %url, "openai models request failed");
         return None;
     }
-    let v: serde_json::Value = resp.json().await.ok()?;
-    let value = Arc::new(v);
-    {
-        if let Ok(mut guard) = openai_catalog_cache().lock() {
-            *guard = Some(OpenAiCatalogEntry {
-                cache_key,
-                fetched_at: Instant::now(),
-                value: Arc::clone(&value),
-            });
-        }
-    }
-    openai_context_from_catalog(value.as_ref(), model)
+    resp.json().await.ok()
+}
+
+async fn fetch_openai_context(
+    client: &LookupClient,
+    base: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<usize> {
+    let catalog = openai_catalog(client, base, api_key).await?;
+    openai_context_from_catalog(&catalog, model)
 }
 
 /// One provider's model ids, stored so a new process can list them at once.
@@ -933,45 +963,14 @@ fn chat_model_ids(catalog: &serde_json::Value) -> Vec<String> {
 }
 
 async fn fetch_openai_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
-    let key = match config.provider.openai.resolve_api_key() {
-        Some(k) => k,
-        None => return Vec::new(),
+    let Some(key) = config.provider.openai.resolve_api_key() else {
+        return Vec::new();
     };
     let base = config.provider.openai.base_url.trim_end_matches('/');
-    let ttl = catalog_cache_ttl();
-    let cache_key = format!("openai|{}|{:x}", base, api_key_tag(&key));
-
-    {
-        let guard = openai_catalog_cache().lock().ok();
-        if let Some(Some(entry)) = guard.as_ref().map(|g| g.as_ref())
-            && entry.cache_key == cache_key
-            && !cache_stale(entry.fetched_at, ttl)
-        {
-            return chat_model_ids(entry.value.as_ref());
-        }
-    }
-
-    let url = format!("{base}/v1/models");
-    let resp = match client.get(&url).bearer_auth(&key).send_trusted().await {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
-    };
-    let v: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let value = Arc::new(v);
-    let ids = chat_model_ids(value.as_ref());
-    {
-        if let Ok(mut guard) = openai_catalog_cache().lock() {
-            *guard = Some(OpenAiCatalogEntry {
-                cache_key,
-                fetched_at: Instant::now(),
-                value,
-            });
-        }
-    }
-    ids
+    openai_catalog(client, base, &key)
+        .await
+        .map(|catalog| chat_model_ids(&catalog))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
