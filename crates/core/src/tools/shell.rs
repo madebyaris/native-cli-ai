@@ -15,6 +15,9 @@ const TAIL_BYTES: usize = 1024 * 1024;
 /// Longest command output, in characters, that reaches the model. It stays in the conversation,
 /// so every later request pays for it again.
 const MAX_MODEL_CHARS: usize = 16_000;
+const SAVED_OUTPUT_PREFIX: &str = "nca-output-";
+/// How long a saved output is kept. Saving the next one removes those that are older.
+const SAVED_OUTPUT_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long to keep reading once the shell has exited. A command it left in the background keeps
 /// the output open, and waiting for it would hold the tool until its timeout.
 const BACKGROUND_GRACE: Duration = Duration::from_millis(250);
@@ -130,7 +133,7 @@ pub async fn run_tool(call_id: &str, command: &str, cwd: &Path, timeout_secs: u6
     }
 }
 
-/// Keep both ends of a long output and save all of it to a file, so the model can search what was
+/// Keep both ends of a long output and save what was captured to a file, so the model can search what was
 /// cut instead of running a slow build again.
 async fn shorten(output: String) -> String {
     if output.chars().count() <= MAX_MODEL_CHARS {
@@ -145,7 +148,7 @@ async fn shorten(output: String) -> String {
     .and_then(Result::ok);
     super::cut_middle(output, MAX_MODEL_CHARS, 50, |omitted| match &saved {
         Some(path) => format!(
-            "\n[... {omitted} characters omitted. All of it is in {}; search that file with rg or sed in a shell command instead of running this again ...]\n",
+            "\n[... {omitted} characters omitted. The captured output is in {}; search that file with rg or sed in a shell command instead of running this again ...]\n",
             path.display()
         ),
         None => format!(
@@ -157,13 +160,34 @@ async fn shorten(output: String) -> String {
 /// Write `output` to a new file in the system's temporary folder, readable by this user only.
 fn save_output(output: &str) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write as _;
+    remove_old_outputs(&std::env::temp_dir(), SAVED_OUTPUT_AGE);
     let mut file = tempfile::Builder::new()
-        .prefix("nca-output-")
+        .prefix(SAVED_OUTPUT_PREFIX)
         .suffix(".log")
         .tempfile()?;
     file.write_all(output.as_bytes())?;
     let (_, path) = file.keep().map_err(|err| err.error)?;
     Ok(path)
+}
+
+/// Delete saved outputs in `dir` that were written longer than `age` ago.
+fn remove_old_outputs(dir: &Path, age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let saved = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(SAVED_OUTPUT_PREFIX));
+        let old = || {
+            let written = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+            written.elapsed().ok().map(|elapsed| elapsed > age)
+        };
+        if saved && old() == Some(true) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -272,9 +296,15 @@ fn kill_group(leader: u32) {
     {
         let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     }
-    // Elsewhere `kill_on_drop` stops the shell itself.
-    #[cfg(not(unix))]
-    let _ = leader;
+    // `/T` includes the processes the command started. It finds them through the shell, so this
+    // has to finish before `kill_on_drop` stops the shell itself.
+    #[cfg(windows)]
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &leader.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 #[cfg(all(test, unix))]
@@ -387,12 +417,27 @@ mod tests {
         assert!(result.output.ends_with("9000\n"));
         assert!(!result.output.contains("buried"));
 
-        let start = result.output.find("All of it is in ").expect("path note") + 16;
+        let start = result.output.find("output is in ").expect("path note") + 13;
         let end = start + result.output[start..].find(';').expect("path end");
         let path = std::path::PathBuf::from(&result.output[start..end]);
         let full = std::fs::read_to_string(&path).expect("saved output");
         assert!(full.contains("\nerror: buried\n"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn only_old_saved_outputs_are_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let saved = dir.path().join("nca-output-a.log");
+        let other = dir.path().join("notes.log");
+        std::fs::write(&saved, "x").expect("write");
+        std::fs::write(&other, "x").expect("write");
+        remove_old_outputs(dir.path(), Duration::from_secs(3600));
+        assert!(saved.exists());
+        std::thread::sleep(Duration::from_millis(20));
+        remove_old_outputs(dir.path(), Duration::ZERO);
+        assert!(!saved.exists());
+        assert!(other.exists());
     }
 
     #[test]
