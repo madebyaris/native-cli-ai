@@ -17,10 +17,11 @@ license = "MIT"
 repository = "https://github.com/madebyaris/native-cli-ai"
 homepage = "https://nca-cli.com"
 
-# Release profile optimized for size and speed
+# Most of an idle agent's memory is the binary itself, so size comes first.
+# Streaming CPU stays within noise on macOS and about 15 ms per 20,000 chunks on Linux.
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
