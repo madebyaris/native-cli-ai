@@ -64,52 +64,11 @@ impl ToolExecutor for RunValidationTool {
             }
         };
 
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-lc")
-            .arg(command)
-            .current_dir(&canonical_cwd)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+        super::shell::run_tool(&call.id, command, &canonical_cwd, timeout_secs).await
+    }
 
-        let output =
-            tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output()).await;
-
-        let output = match output {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => {
-                return ToolResult {
-                    call_id: call.id.clone(),
-                    success: false,
-                    output: String::new(),
-                    error: Some(format!("failed to run validation command: {err}")),
-                };
-            }
-            Err(_) => {
-                return ToolResult {
-                    call_id: call.id.clone(),
-                    success: false,
-                    output: String::new(),
-                    error: Some(format!(
-                        "validation command timed out after {timeout_secs}s"
-                    )),
-                };
-            }
-        };
-
-        let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-        if !output.stderr.is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
-        }
-
-        ToolResult {
-            call_id: call.id.clone(),
-            success: output.status.success(),
-            output: text,
-            error: None,
-        }
+    fn stops_on_cancel(&self) -> bool {
+        true
     }
 }
 

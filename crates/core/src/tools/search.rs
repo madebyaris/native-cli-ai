@@ -162,6 +162,10 @@ impl ToolExecutor for SearchCodeTool {
         }
     }
 
+    fn stops_on_cancel(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, call: &ToolCall) -> ToolResult {
         let pattern = call.input["pattern"]
             .as_str()
@@ -203,7 +207,8 @@ impl ToolExecutor for SearchCodeTool {
             .arg("--color=never")
             .arg(pattern.as_str())
             .arg(search_root.as_str())
-            .current_dir(&self.workspace_root);
+            .current_dir(&self.workspace_root)
+            .kill_on_drop(true);
 
         if fixed_strings {
             cmd.arg("--fixed-strings");

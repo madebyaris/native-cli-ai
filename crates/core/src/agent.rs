@@ -767,8 +767,10 @@ impl AgentLoop {
         let mut cancel_poll = tokio::time::interval(Duration::from_millis(25));
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut usage = TokenUsage::default();
+        let mut queued = None;
         loop {
             let chunk = tokio::select! {
+                biased;
                 _ = cancel_poll.tick() => {
                     if self.is_cancelled() {
                         self.emit(AgentEvent::Error {
@@ -781,7 +783,7 @@ impl AgentLoop {
                     }
                     continue;
                 }
-                chunk = stream.recv() => chunk,
+                chunk = next_chunk(&mut stream, &mut queued) => chunk,
             };
             let Some(chunk) = chunk else {
                 break;
@@ -793,6 +795,16 @@ impl AgentLoop {
                             state: BusyState::Streaming,
                         })
                         .await;
+                    }
+                    let mut delta = delta;
+                    while let Ok(next) = stream.try_recv() {
+                        match next {
+                            StreamChunk::TextDelta(more) => delta.push_str(&more),
+                            other => {
+                                queued = Some(other);
+                                break;
+                            }
+                        }
                     }
                     out.text.push_str(&delta);
                     self.emit(AgentEvent::TokensStreamed { delta }).await;
@@ -1121,8 +1133,20 @@ impl AgentLoop {
             }
         } else if !parallel.is_empty() {
             let futs = parallel.iter().map(|(i, call)| {
-                let fut = self.tools.execute(call);
-                async move { (*i, fut.await) }
+                let run = self.tools.execute(call);
+                let cancel = self
+                    .tools
+                    .stops_on_cancel(&call.name)
+                    .then(|| self.cancel_flag.clone());
+                async move {
+                    let result = match cancel {
+                        Some(cancel) => unless_cancelled(cancel, run)
+                            .await
+                            .unwrap_or_else(|| cancelled_result(&call.id)),
+                        None => run.await,
+                    };
+                    (*i, result)
+                }
             });
             let executed: Vec<(usize, ToolResult)> = join_all(futs).await;
             for (i, result) in executed {
@@ -1232,12 +1256,14 @@ fn cleanup_processed_attachments(
 
 fn format_tool_result(result: &nca_common::tool::ToolResult) -> String {
     if result.success {
-        result.output.clone()
-    } else {
-        result
-            .error
-            .clone()
-            .unwrap_or_else(|| "tool failed".to_string())
+        return result.output.clone();
+    }
+    // A failed build or test explains itself in its output, so send both.
+    match (result.error.as_deref(), result.output.trim_end()) {
+        (Some(error), "") => error.to_string(),
+        (Some(error), output) => format!("{error}\n{output}"),
+        (None, "") => "tool failed".to_string(),
+        (None, output) => format!("tool failed\n{output}"),
     }
 }
 
@@ -1248,6 +1274,17 @@ fn cancelled_result(call_id: &str) -> ToolResult {
         success: false,
         output: String::new(),
         error: Some("run cancelled".into()),
+    }
+}
+
+/// The chunk set aside while joining text, or the next one from the provider.
+async fn next_chunk(
+    stream: &mut tokio::sync::mpsc::Receiver<StreamChunk>,
+    queued: &mut Option<StreamChunk>,
+) -> Option<StreamChunk> {
+    match queued.take() {
+        Some(chunk) => Some(chunk),
+        None => stream.recv().await,
     }
 }
 

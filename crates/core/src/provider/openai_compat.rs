@@ -7,6 +7,7 @@ use nca_common::tool::{ToolCall, ToolDefinition};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+use super::sse::{ChunkSender, LineBuffer};
 use super::{ChatOptions, ProviderError, StreamChunk};
 
 pub fn openai_request_body(
@@ -205,36 +206,39 @@ pub fn spawn_openai_stream_with_meta(
     let mut byte_stream = response.bytes_stream();
 
     tokio::spawn(async move {
-        let mut buffer: Vec<u8> = Vec::new();
+        let mut tx = ChunkSender::new(tx);
+        let mut buffer = LineBuffer::default();
         let mut tool_calls: BTreeMap<u64, ToolCallAccumulator> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
         let mut reasoning_tokens: u64 = 0;
         let mut api_cost_usd: Option<f64> = None;
 
-        while let Some(item) = byte_stream.next().await {
+        loop {
+            let item = tokio::select! {
+                item = byte_stream.next() => item,
+                () = tx.closed() => return,
+            };
+            let Some(item) = item else {
+                break;
+            };
             let chunk = match item {
                 Ok(chunk) => chunk,
                 Err(err) => {
                     // Half-received tool calls are dropped so a broken stream never runs them.
-                    let _ = tx
-                        .send(StreamChunk::Failed(format!(
-                            "{provider_name} stream error: {}",
-                            error_chain(&err)
-                        )))
-                        .await;
-                    let _ = tx.send(StreamChunk::Done).await;
+                    tx.send(StreamChunk::Failed(format!(
+                        "{provider_name} stream error: {}",
+                        error_chain(&err)
+                    )))
+                    .await;
+                    tx.send(StreamChunk::Done).await;
                     return;
                 }
             };
 
-            buffer.extend_from_slice(&chunk);
+            buffer.push(&chunk);
 
-            // Split on the newline byte before decoding, so a multi-byte character that
-            // straddles two network chunks is decoded whole.
-            while let Some(nl) = buffer.iter().position(|&byte| byte == b'\n') {
-                let line_bytes: Vec<u8> = buffer.drain(..=nl).collect();
-                let raw = String::from_utf8_lossy(&line_bytes).into_owned();
-                let line = raw.trim_end_matches('\r').trim();
+            while let Some(line) = buffer.next_line() {
+                let line = line.as_ref();
 
                 if line.is_empty() || line.starts_with(':') {
                     continue;
@@ -248,15 +252,14 @@ pub fn spawn_openai_stream_with_meta(
                 if data == "[DONE]" {
                     if reasoning_tokens > 0 || api_cost_usd.is_some() || !dropped_params.is_empty()
                     {
-                        let _ = tx
-                            .send(StreamChunk::UsageMeta {
-                                reasoning_tokens,
-                                api_cost_usd,
-                                dropped_params,
-                            })
-                            .await;
+                        tx.send(StreamChunk::UsageMeta {
+                            reasoning_tokens,
+                            api_cost_usd,
+                            dropped_params,
+                        })
+                        .await;
                     }
-                    finish_openai_stream(&tx, &mut tool_calls, finish_reason).await;
+                    finish_openai_stream(&mut tx, &mut tool_calls, finish_reason).await;
                     return;
                 }
 
@@ -270,12 +273,11 @@ pub fn spawn_openai_stream_with_meta(
                         .get("message")
                         .and_then(Value::as_str)
                         .map_or_else(|| error.to_string(), str::to_string);
-                    let _ = tx
-                        .send(StreamChunk::Failed(format!(
-                            "{provider_name} stream error: {message}"
-                        )))
-                        .await;
-                    let _ = tx.send(StreamChunk::Done).await;
+                    tx.send(StreamChunk::Failed(format!(
+                        "{provider_name} stream error: {message}"
+                    )))
+                    .await;
+                    tx.send(StreamChunk::Done).await;
                     return;
                 }
 
@@ -294,15 +296,14 @@ pub fn spawn_openai_stream_with_meta(
                         api_cost_usd = Some(cost);
                     }
                     if input_tokens > 0 || output_tokens > 0 {
-                        let _ = tx
-                            .send(StreamChunk::Usage {
-                                input_tokens,
-                                cached_input_tokens: cached_prompt_tokens(usage),
-                                // OpenAI-style caches do not charge for writes.
-                                cache_write_input_tokens: 0,
-                                output_tokens,
-                            })
-                            .await;
+                        tx.send(StreamChunk::Usage {
+                            input_tokens,
+                            cached_input_tokens: cached_prompt_tokens(usage),
+                            // OpenAI-style caches do not charge for writes.
+                            cache_write_input_tokens: 0,
+                            output_tokens,
+                        })
+                        .await;
                     }
                 }
 
@@ -313,13 +314,13 @@ pub fn spawn_openai_stream_with_meta(
                 for choice in choices {
                     let delta = &choice["delta"];
                     if let Some(text) = reasoning_text(delta) {
-                        let _ = tx.send(StreamChunk::ReasoningDelta(text.to_string())).await;
+                        tx.reasoning(text).await;
                     }
 
                     if let Some(text) = delta["content"].as_str()
                         && !text.is_empty()
                     {
-                        let _ = tx.send(StreamChunk::TextDelta(text.to_string())).await;
+                        tx.text(text).await;
                     }
 
                     if let Some(tool_deltas) = delta["tool_calls"].as_array() {
@@ -344,24 +345,24 @@ pub fn spawn_openai_stream_with_meta(
                         .filter(|reason| !reason.is_empty())
                     {
                         if reason == "tool_calls" {
-                            flush_openai_tool_calls(&tx, &mut tool_calls).await;
+                            flush_openai_tool_calls(&mut tx, &mut tool_calls).await;
                         }
                         finish_reason.get_or_insert_with(|| reason.to_string());
                     }
                 }
             }
+            tx.flush().await;
         }
 
         if reasoning_tokens > 0 || api_cost_usd.is_some() || !dropped_params.is_empty() {
-            let _ = tx
-                .send(StreamChunk::UsageMeta {
-                    reasoning_tokens,
-                    api_cost_usd,
-                    dropped_params,
-                })
-                .await;
+            tx.send(StreamChunk::UsageMeta {
+                reasoning_tokens,
+                api_cost_usd,
+                dropped_params,
+            })
+            .await;
         }
-        finish_openai_stream(&tx, &mut tool_calls, finish_reason).await;
+        finish_openai_stream(&mut tx, &mut tool_calls, finish_reason).await;
     });
 
     rx
@@ -400,15 +401,15 @@ fn reasoning_text(delta: &Value) -> Option<&str> {
 
 /// End of a healthy stream: flush pending tool calls, report why the model stopped, then `Done`.
 async fn finish_openai_stream(
-    tx: &tokio::sync::mpsc::Sender<StreamChunk>,
+    tx: &mut ChunkSender,
     tool_calls: &mut BTreeMap<u64, ToolCallAccumulator>,
     finish_reason: Option<String>,
 ) {
     flush_openai_tool_calls(tx, tool_calls).await;
     if let Some(reason) = finish_reason {
-        let _ = tx.send(StreamChunk::Finish { reason }).await;
+        tx.send(StreamChunk::Finish { reason }).await;
     }
-    let _ = tx.send(StreamChunk::Done).await;
+    tx.send(StreamChunk::Done).await;
 }
 
 /// Map a non-success HTTP response to a typed error. Shared by every provider wire format.
@@ -495,7 +496,7 @@ struct ToolCallAccumulator {
 }
 
 async fn flush_openai_tool_calls(
-    tx: &tokio::sync::mpsc::Sender<StreamChunk>,
+    tx: &mut ChunkSender,
     tool_calls: &mut BTreeMap<u64, ToolCallAccumulator>,
 ) {
     let drained = std::mem::take(tool_calls);
@@ -509,8 +510,7 @@ async fn flush_openai_tool_calls(
         } else {
             call.id
         };
-        let _ = tx
-            .send(tool_call_chunk(id, call.name, call.arguments))
+        tx.send(tool_call_chunk(id, call.name, call.arguments))
             .await;
     }
 }
@@ -819,18 +819,18 @@ mod tests {
         ]))
         .await;
 
-        let reasoning: Vec<&str> = chunks
+        let reasoning: String = chunks
             .iter()
             .filter_map(|chunk| match chunk {
                 StreamChunk::ReasoningDelta(text) => Some(text.as_str()),
                 _ => None,
             })
             .collect();
-        assert_eq!(reasoning, ["think", "more", "fallback"]);
-        assert_eq!(
-            chunk_kinds(&chunks),
-            ["reasoning", "reasoning", "reasoning", "text", "done"]
-        );
+        assert_eq!(reasoning, "thinkmorefallback");
+        // How many deltas arrive depends on how the network splits the body.
+        let mut kinds = chunk_kinds(&chunks);
+        kinds.dedup();
+        assert_eq!(kinds, ["reasoning", "text", "done"]);
     }
 
     #[tokio::test]

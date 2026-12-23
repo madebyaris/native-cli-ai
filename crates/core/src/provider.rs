@@ -11,6 +11,7 @@ pub mod openai_compat;
 pub mod openrouter;
 pub mod param_fallback;
 pub mod plan_cache;
+mod sse;
 #[cfg(test)]
 pub mod test_support;
 pub mod validate;

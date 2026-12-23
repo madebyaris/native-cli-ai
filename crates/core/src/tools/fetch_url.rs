@@ -43,6 +43,10 @@ impl ToolExecutor for FetchUrlTool {
         }
     }
 
+    fn stops_on_cancel(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, call: &ToolCall) -> ToolResult {
         let url = call.input["url"].as_str().unwrap_or("").trim();
         if url.is_empty() {

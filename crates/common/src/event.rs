@@ -55,6 +55,21 @@ impl EventEnvelope {
             event,
         }
     }
+
+    /// Encode `event` as one line of the event log, without cloning it.
+    pub fn encode_line(id: u64, event: &AgentEvent) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct Borrowed<'a> {
+            id: u64,
+            ts: Option<DateTime<Utc>>,
+            event: &'a AgentEvent,
+        }
+        serde_json::to_string(&Borrowed {
+            id,
+            ts: Some(Utc::now()),
+            event,
+        })
+    }
 }
 
 /// Events emitted by the agent runtime, broadcast over IPC to the CLI.

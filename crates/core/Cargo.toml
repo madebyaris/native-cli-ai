@@ -24,6 +24,9 @@ regex = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 tempfile = "3"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 

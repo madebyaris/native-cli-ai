@@ -442,15 +442,90 @@ impl CliPermissionMode {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match try_main().await {
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    init_tracing(cli.verbose);
+
+    // ACP is dispatched before the terminal code paths and never enters them.
+    let result = match &cli.command {
+        Some(Command::Acp {
+            model,
+            safe,
+            permission_mode,
+        }) => run_acp(&cli, model.clone(), *safe, *permission_mode),
+        _ => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(Into::into)
+            .and_then(|runtime| {
+                runtime.spawn(exit_on_signal());
+                runtime.block_on(try_main(cli))
+            }),
+    };
+
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let safe = nca_common::secrets::redact_env_secrets(&error.to_string());
             eprintln!("Error: {safe}");
             classify_exit_code(&error)
         }
+    }
+}
+
+fn init_tracing(verbose: bool) {
+    let filter = if verbose { "debug" } else { "warn" };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+    tracing::info!("nca starting");
+}
+
+/// Serve ACP. stdout belongs to the JSON-RPC stream: nothing else may write to it.
+fn run_acp(
+    cli: &Cli,
+    model: Option<String>,
+    safe: bool,
+    permission_mode: Option<CliPermissionMode>,
+) -> anyhow::Result<()> {
+    let config = load_config(cli)?;
+    let options = nca_acp::AcpOptions {
+        // The global `--model` is applied to the startup config, but the server reloads config
+        // per workspace, so pass it through explicitly.
+        model: model.or_else(|| cli.model.clone()),
+        safe: safe || cli.safe,
+        permission_mode: permission_mode.or(cli.permission_mode).map(Into::into),
+    };
+    // Everything ACP does is I/O, and blocking work already goes to the blocking pool. One thread
+    // avoids waking a second one for every streamed token.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.spawn(exit_on_signal());
+    runtime.block_on(nca_acp::run(config, options))
+}
+
+/// Stop running commands, then exit, on Ctrl-C or a termination signal. Commands run in their own
+/// process group, so the terminal's Ctrl-C reaches only nca.
+async fn exit_on_signal() {
+    #[cfg(unix)]
+    let signal = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+            return;
+        };
+        tokio::select! {
+            interrupt = tokio::signal::ctrl_c() => interrupt.map(|()| 2),
+            _ = terminate.recv() => Ok(15),
+        }
+    };
+    #[cfg(not(unix))]
+    let signal = tokio::signal::ctrl_c().await.map(|()| 2);
+
+    if let Ok(signal) = signal {
+        nca_core::tools::shell::stop_all();
+        std::process::exit(128 + signal);
     }
 }
 
@@ -471,19 +546,9 @@ fn apply_provider_cli_override(config: &mut NcaConfig, raw: &str) -> anyhow::Res
     Ok(())
 }
 
-async fn try_main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-
-    let filter = if cli.verbose { "debug" } else { "warn" };
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
-
-    tracing::info!("nca starting");
+/// The saved config with the global command-line overrides applied.
+fn load_config(cli: &Cli) -> anyhow::Result<NcaConfig> {
     let mut config = NcaConfig::load()?;
-    let orchestration_context = OrchestrationContext::from_env();
-
     if let Some(provider) = &cli.provider {
         apply_provider_cli_override(&mut config, provider)?;
     }
@@ -502,30 +567,15 @@ async fn try_main() -> anyhow::Result<()> {
     if let Some(max_turns) = cli.max_turns {
         config.session.max_turns_per_run = max_turns;
     }
+    Ok(config)
+}
 
+async fn try_main(cli: Cli) -> anyhow::Result<()> {
+    let mut config = load_config(&cli)?;
+    let orchestration_context = OrchestrationContext::from_env();
     let workspace_root = PathBuf::from(".");
     match cli.command {
-        Some(Command::Acp {
-            model,
-            safe,
-            permission_mode,
-        }) => {
-            // stdout belongs to the JSON-RPC stream: nothing else may write to it.
-            let safe = safe || cli.safe;
-            let permission_mode = permission_mode.or(cli.permission_mode);
-            // The global `--model` is applied to the startup config, but the
-            // server reloads config per workspace, so pass it through explicitly.
-            let model = model.or_else(|| cli.model.clone());
-            nca_acp::run(
-                config,
-                nca_acp::AcpOptions {
-                    model,
-                    safe,
-                    permission_mode: permission_mode.map(Into::into),
-                },
-            )
-            .await?;
-        }
+        Some(Command::Acp { .. }) => anyhow::bail!("`nca acp` is served before this point"),
         Some(Command::Run(run_args)) => {
             let RunCommandArgs {
                 prompt,

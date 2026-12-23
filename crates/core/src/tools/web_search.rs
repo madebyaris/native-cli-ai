@@ -277,6 +277,10 @@ impl ToolExecutor for WebSearchTool {
         }
     }
 
+    fn stops_on_cancel(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, call: &ToolCall) -> ToolResult {
         let query = call.input["query"]
             .as_str()

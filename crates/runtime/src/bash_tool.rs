@@ -43,23 +43,10 @@ impl ToolExecutor for RuntimeBashTool {
         let command = call.input["command"].as_str().unwrap_or("");
         let timeout_secs = call.input["timeout_secs"].as_u64().unwrap_or(30);
 
-        match self.pty.exec(command, timeout_secs).await {
-            Ok(out) => ToolResult {
-                call_id: call.id.clone(),
-                success: out.exit_code == 0,
-                output: if out.stdout.is_empty() {
-                    format!("Command exited with status {}", out.exit_code)
-                } else {
-                    out.stdout
-                },
-                error: None,
-            },
-            Err(err) => ToolResult {
-                call_id: call.id.clone(),
-                success: false,
-                output: String::new(),
-                error: Some(err.to_string()),
-            },
-        }
+        self.pty.exec(&call.id, command, timeout_secs).await
+    }
+
+    fn stops_on_cancel(&self) -> bool {
+        true
     }
 }

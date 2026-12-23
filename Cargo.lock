@@ -2309,6 +2309,7 @@ dependencies = [
  "nca-common",
  "regex",
  "reqwest",
+ "rustix 1.1.4",
  "scraper",
  "serde",
  "serde_json",
