@@ -1,6 +1,6 @@
 # ACP performance: CPU, memory, startup, and tokens
 
-Status: in progress.
+Status: implemented.
 
 ## Why
 
@@ -37,6 +37,33 @@ The [fx vs nca benchmark](https://troupe-harness-bench.pages.dev/) (23 December 
 8. Kill the whole process group when a command is cancelled or times out, so it stops using CPU and memory.
 9. When reasoning uses up the output limit, ask once for a smaller step before failing.
 10. Keep the TUI out of ACP: a test checks that `nca-acp` and what it depends on never depend on `nca-tui`.
+
+11. Keep both ends of long command output, 16,000 characters in all, and save the full output to a file the model can search.
+
+## Results on macOS
+
+Median of 3 runs against a local fake model server, release builds.
+
+| Measure | nca before | nca after | fx |
+|---|---|---|---|
+| Startup, cold / warm | 17.8 / 9.4 ms | 9.0 / 5.7 ms | 5.2 / 4.7 ms |
+| RSS, one chat | 16.9 MB | 15.5 MB | 4.9 MB |
+| Footprint, one chat | 4.8 MB | 4.0 MB | 2.0 MB |
+| RSS, after 20 turns | 19.1 MB | 17.5 MB | 8.4 MB |
+| Threads | 12 | 4 | 4 |
+| CPU, 20 turns | 0.143 s | 0.036 s | 0.058 s |
+| CPU, 20,000 chunks at full speed | 0.871 s | 0.077 s | 0.136 s |
+| CPU, 20,000 chunks at a steady pace | 1.561 s | 0.565 s | 0.475 s |
+
+Size of one tool result as the model receives it, in characters:
+
+| Tool call | Before | After |
+|---|---|---|
+| `search_code` with 347 matches, 100 shown | 29,219 | 6,067 |
+| `search_code` with context lines | 29,999 | 9,532 |
+| Failed build with 18,000 lines | 11 (`tool failed`) | 16,028, with a path to the full log |
+
+The page's per-task token counts need its tasks and models, so they have not been measured again.
 
 ## Not in this change
 

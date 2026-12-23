@@ -11,6 +11,8 @@ nca acp
 The client spawns the process, writes JSON-RPC to its stdin, and reads JSON-RPC
 from its stdout. nca runs the same agent loop, tools, approvals, and session
 store it uses in the terminal; ACP is only a transport and a translation layer.
+It never starts the terminal UI: `nca acp` runs on a single thread, before any terminal code is
+reached, and a test keeps the `nca-acp` crate free of terminal dependencies.
 
 ## Add it to a client
 
@@ -66,7 +68,7 @@ terminal run in that directory.
 |---|---|
 | `session/new` | Creates a session in the requested `cwd`, persisted like any other nca session. |
 | `session/prompt` | Runs one turn. Text, images, `resource_link`, and text resources are accepted. |
-| `session/cancel` | Interrupts the running turn and answers `stopReason: "cancelled"`. |
+| `session/cancel` | Interrupts the running turn and answers `stopReason: "cancelled"`. A running shell command is stopped together with the processes it started. |
 | `session/load` | Replays the saved event log as `session/update` notifications, then resumes the session. |
 | `session/list` | Lists saved sessions for the `cwd`, newest first. |
 | `session/delete` | Stops the live supervisor, then removes the session JSON and event log. A running prompt blocks deletion. |
@@ -159,12 +161,9 @@ Measured on macOS with the release build (physical footprint):
 
 | State | Footprint |
 |---|---|
-| After `initialize`, no session | 3.5 MB |
-| One live session, idle | 4.8 MB |
-| Streaming a reply | 5.2 MB |
-| After 10 turns | 5.6 MB |
-| 3 live sessions | 5.7 MB |
-| 5 sessions opened, 3 live after eviction | 5.8 MB |
+| One session, idle | 4.0 MB |
+| 5 sessions opened, 3 live after eviction | 4.5 MB |
+| After 20 turns (40 model requests) | 5.5 MB |
 
 Footprint varies by about ±0.2 MB between runs.
 
