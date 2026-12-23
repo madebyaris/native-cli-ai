@@ -1081,6 +1081,61 @@ mod disk_cache_tests {
         assert_eq!(limits.context_window, 777_000);
     }
 
+    /// Serves every request with `status` and `body` after a pause, and counts the requests.
+    async fn model_list_server(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let _ = socket.read(&mut buffer).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        (base, requests)
+    }
+
+    #[tokio::test]
+    async fn simultaneous_lookups_share_one_model_list_request() {
+        let client = http_client().expect("client");
+        for (status, body, found) in [
+            (
+                "200 OK",
+                r#"{"data":[{"id":"m","context_length":1000}]}"#,
+                true,
+            ),
+            ("500 Internal Server Error", "", false),
+        ] {
+            let (base, requests) = model_list_server(status, body).await;
+            let (first, second) = tokio::join!(
+                openai_catalog(&client, &base, "k"),
+                openai_catalog(&client, &base, "k")
+            );
+            assert_eq!((first.is_some(), second.is_some()), (found, found));
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
     #[test]
     fn catalog_lists_only_models_that_can_chat_with_tools() {
         let catalog = serde_json::json!({"data": [
