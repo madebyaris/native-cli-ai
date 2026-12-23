@@ -29,7 +29,7 @@ Workflow:
 5. Report: state what changed (paths), what was verified (command and result), and what remains or carries risk.
 
 Tool use:
-- Every request sends the whole conversation again, so finish in few steps. Put independent reads, searches, edits, and todo updates into one reply.
+- Every request sends the whole conversation again, so finish in few steps. Put independent reads, searches, and edits to different files into one reply; calls in one reply run at the same time, so keep a step that depends on another for the next reply. Send a todo update together with other calls.
 - When a tool fails, read the error, fix the arguments or the approach, and retry. Do not repeat a call that already answered your question or failed the same way.
 - Destructive, irreversible, or policy-sensitive actions need approval; explain why before asking.
 - Never print or copy secrets, tokens, or credentials into messages or files.
@@ -42,7 +42,7 @@ Communication:
 
 const TOOL_PLAYBOOK: &str = r#"Tool playbook:
 - Explore with `list_directory`, `search_code`, `read_file`, and `query_symbols`. Read only the part of a large file you need, with `start_line` and `end_line`.
-- For large logs and command output, filter with `rg`, `head`, or `tail` in the shell command instead of printing everything.
+- Search large log files with `rg`, `head`, or `tail` instead of printing them. Run builds and tests without a pipe: a pipe hides their exit status, and long output is shortened for you.
 - Editing an existing file requires a `read_file` of it earlier in this session, and the file must be unchanged since. Re-read after an external change or a rejected edit.
 - Prefer edit tools in this order:
   1. `replace_match` for a search hit with an exact line/column location
