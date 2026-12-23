@@ -26,6 +26,7 @@ const MAX_PROVIDER_ATTEMPTS: u32 = 4;
 const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const MAX_EMPTY_RETRIES: u32 = 2;
+const MAX_LENGTH_RETRIES: u32 = 2;
 const MAX_CONSECUTIVE_TOOL_FAILURES: u32 = 3;
 /// Identical tool calls in a row: nudge the model at the first limit, stop at the second.
 const DOOM_LOOP_NUDGE_STREAK: u32 = 3;
@@ -45,6 +46,7 @@ const MAX_RAW_ARGUMENTS_IN_ERROR: usize = 500;
 const LENGTH_LIMIT_MESSAGE: &str = "Model stopped at its output token limit before producing a visible answer. Reasoning models can spend the whole budget on hidden reasoning; raise `model.max_tokens` in config or choose a non-reasoning model.";
 const EMPTY_RESPONSE_NUDGE: &str = "Your last reply was empty. Continue the task: call a tool if you still need information or an action, otherwise give the final answer now.";
 const LENGTH_LIMIT_NUDGE: &str = "Your last reply reached the output token limit before any visible text or tool call, and its reasoning was lost. Do not plan the whole task again. Take one small step now: make a single tool call, or write one part of the answer. Write large files in parts.";
+const LENGTH_LIMIT_FINAL_NUDGE: &str = "Your last two replies both hit the output token limit before any visible text or tool call. Keep your reasoning to a few sentences and make one small tool call right away, such as writing an initial file skeleton and adding to it in later steps.";
 const VERIFICATION_NUDGE: &str = "You changed files in this turn but have not run a validation check since. Run the most relevant check with run_validation, such as the build or test command, then give the final answer. If no check can run here, say exactly why.";
 
 fn is_interactive_tool(name: &str) -> bool {
@@ -319,7 +321,7 @@ impl AgentLoop {
 
         let mut turn = 0_u32;
         let mut empty_retries = 0_u32;
-        let mut length_nudged = false;
+        let mut length_retries = 0_u32;
         let mut attachments_cleaned = attachments.is_empty();
         // Consecutive failures of the same tool — stops infinite retry loops.
         let mut consecutive_tool_failures: u32 = 0;
@@ -383,16 +385,23 @@ impl AgentLoop {
 
             if model_turn.has_no_visible_output() {
                 if model_turn.finish_reason.as_deref() == Some("length") {
-                    // The same request would be cut again, so ask once for a smaller step.
-                    if !length_nudged {
-                        length_nudged = true;
+                    // The same request would be cut again, so ask for a smaller step.
+                    length_retries += 1;
+                    if length_retries <= MAX_LENGTH_RETRIES {
                         self.emit(AgentEvent::Checkpoint {
                             phase: "provider_retry".into(),
-                            detail: "Output token limit reached before a visible answer; asking for a smaller step".into(),
+                            detail: format!(
+                                "Output token limit reached before a visible answer — retry {length_retries}/{MAX_LENGTH_RETRIES}"
+                            ),
                             turn,
                         })
                         .await;
-                        pending_nudge = Some(harness_note(LENGTH_LIMIT_NUDGE));
+                        let nudge = if length_retries == 1 {
+                            LENGTH_LIMIT_NUDGE
+                        } else {
+                            LENGTH_LIMIT_FINAL_NUDGE
+                        };
+                        pending_nudge = Some(harness_note(nudge));
                         continue;
                     }
                     self.emit(AgentEvent::Error {
@@ -422,6 +431,9 @@ impl AgentLoop {
                     "Provider returned empty response with no tool calls after retries".into(),
                 ));
             }
+
+            empty_retries = 0;
+            length_retries = 0;
 
             if model_turn.tool_calls.is_empty() && model_turn.invalid_calls.is_empty() {
                 self.messages
@@ -1613,27 +1625,57 @@ mod loop_tests {
     }
 
     #[tokio::test]
-    async fn length_cutoff_without_visible_output_asks_once_for_a_smaller_step() {
-        let (mut agent, requests) = agent_with(vec![cut_off_reply(), finished("done")], 8, vec![]);
+    async fn length_cutoff_without_visible_output_retries_with_stronger_nudge() {
+        let (mut agent, requests) = agent_with(
+            vec![cut_off_reply(), cut_off_reply(), finished("done")],
+            8,
+            vec![],
+        );
         let answer = agent
             .run_turn("hello", Path::new("."), &[])
             .await
             .expect("turn");
         assert_eq!(answer, "done");
         let recorded = requests.lock().expect("requests");
-        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded.len(), 3);
         assert!(has_harness_note(&recorded[1].messages, "one small step"));
+        assert!(has_harness_note(&recorded[2].messages, "last two replies"));
     }
 
     #[tokio::test]
     async fn repeated_length_cutoff_without_visible_output_fails() {
-        let (mut agent, requests) = agent_with(vec![cut_off_reply(), cut_off_reply()], 8, vec![]);
+        let (mut agent, requests) = agent_with(
+            vec![cut_off_reply(), cut_off_reply(), cut_off_reply()],
+            8,
+            vec![],
+        );
         let err = agent
             .run_turn("hello", Path::new("."), &[])
             .await
-            .expect_err("a second length cutoff must fail");
+            .expect_err("a third length cutoff must fail");
         assert!(err.to_string().contains("output token limit"), "{err}");
-        assert_eq!(requests.lock().expect("requests").len(), 2);
+        assert_eq!(requests.lock().expect("requests").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn length_cutoff_budget_resets_after_progress() {
+        let (mut agent, requests) = agent_with(
+            vec![
+                cut_off_reply(),
+                cut_off_reply(),
+                Ok(vec![call("c1", "echo", json!({})), StreamChunk::Done]),
+                cut_off_reply(),
+                finished("done"),
+            ],
+            8,
+            vec![],
+        );
+        let answer = agent
+            .run_turn("hello", Path::new("."), &[])
+            .await
+            .expect("turn");
+        assert_eq!(answer, "done");
+        assert_eq!(requests.lock().expect("requests").len(), 5);
     }
 
     #[tokio::test]
