@@ -53,7 +53,7 @@ terminal run in that directory.
 
 ## What the client gets
 
-`initialize` answers protocol version **1** and advertises:
+`initialize` answers the negotiated protocol version. A client that asks for **2** gets **2**; a client that asks for **1** gets **1**. v1 advertises:
 
 - `loadSession` — reopen a saved session and replay its history.
 - `sessionCapabilities.list` — list sessions for the workspace.
@@ -70,8 +70,12 @@ terminal run in that directory.
 | `session/prompt` | Runs one turn. Text, images, `resource_link`, and text resources are accepted. |
 | `session/cancel` | Interrupts the running turn and answers `stopReason: "cancelled"`. A running shell command is stopped together with the processes it started. |
 | `session/load` | Replays the saved event log as `session/update` notifications, then resumes the session. |
+| `session/resume` | Restores a saved session. v1 resume does not replay history; v2 resume replays only when `replayFrom` is `{ "type": "start" }`. |
+| `session/fork` | Copies the source session into a new session. Later work on the fork does not change the parent. |
+| `session/close` | Cancels a running turn, saves, and drops the live supervisor. The session stays on disk and can be resumed. |
 | `session/list` | Lists saved sessions for the `cwd`, newest first. |
 | `session/delete` | Stops the live supervisor, then removes the session JSON and event log. A running prompt blocks deletion. |
+| `_session/steering` | Injects a message into a running turn. Advertised as `_meta.steering.supported`. |
 
 `session/load` finishes replaying before it responds, so a client can treat the
 response as "history is complete".
@@ -83,7 +87,7 @@ Modes map onto nca's permission modes:
 | Mode id | Label | Meaning |
 |---|---|---|
 | `plan` | Plan | Read-only planning; no edits or commands. |
-| `ask` | Ask | Same rules as Accept edits: ask only for dangerous actions. |
+| `ask` | Ask | Ask before shell writes, interpreters, redirects, and paths outside the workspace. Only verified read-only commands skip the prompt. |
 | `accept-edits` | Accept edits | Run edits and safe commands; ask only for dangerous ones. |
 | `dont-ask` | Don't ask | Never prompt; deny anything that would need approval. |
 | `bypass` | Bypass | Skip all permission checks. |
@@ -122,6 +126,8 @@ turn instead of hanging.
 - Text deltas are coalesced to at most one `agent_message_chunk` per ~16 ms or
   256 bytes, whichever comes first. The last chunk is flushed before the prompt
   response, so clients never lose the tail of an answer.
+- Reasoning deltas are streamed as `agent_thought_chunk` updates as they arrive,
+  before or alongside the answer text.
 - Tool calls become `tool_call` / `tool_call_update` with a kind (`read`,
   `edit`, `delete`, `move`, `search`, `execute`, `fetch`, `think`), a title, the
   touched file paths, and the raw input/output. Tool output is truncated at
@@ -169,7 +175,7 @@ Footprint varies by about ±0.2 MB between runs.
 
 ## Limits
 
-- ACP v1 only. A client that asks for v2 gets `protocolVersion: 1`.
+- A client that asks for v2 is served v2. A client that asks for v1 is served v1.
 - One prompt at a time per session; a second concurrent prompt is rejected.
 - Client-provided `mcpServers` in `session/new` are accepted but not connected;
   nca uses the MCP servers from its own config.

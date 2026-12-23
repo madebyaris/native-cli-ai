@@ -210,18 +210,22 @@ impl Supervisor {
             match cfg.approval_handler {
                 Some(handler) => {
                     approval_pending = None;
-                    ApprovalPolicy::new(config.permissions.clone()).with_handler(handler)
+                    ApprovalPolicy::new(config.permissions.clone())
+                        .with_workspace(workspace_root.clone())
+                        .with_handler(handler)
                 }
                 None => {
                     let ipc_handler = IpcApprovalHandler::new();
                     approval_pending = Some(ipc_handler.pending());
                     ApprovalPolicy::new(config.permissions.clone())
+                        .with_workspace(workspace_root.clone())
                         .with_handler(ipc_handler as Arc<dyn ApprovalHandler>)
                 }
             }
         } else {
             approval_pending = None;
             ApprovalPolicy::new(config.permissions.clone())
+                .with_workspace(workspace_root.clone())
                 .fail_on_ask()
                 .with_handler(Arc::new(AutoDenyHandler) as Arc<dyn ApprovalHandler>)
         };
@@ -981,6 +985,11 @@ impl Supervisor {
 
     pub fn agent_mut(&mut self) -> &mut AgentLoop {
         &mut self.agent
+    }
+
+    /// Queue a user message for the turn that is currently running.
+    pub fn steer_queue(&self) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        self.agent.steer_queue()
     }
 
     /// Apply a new [`NcaConfig`] and rebuild the active LLM provider (in-session provider switch).

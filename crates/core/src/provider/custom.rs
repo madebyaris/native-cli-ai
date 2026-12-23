@@ -341,6 +341,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_openai_provider_keeps_image_url_blocks() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"saw it\"},\"index\":0,\"finish_reason\":null}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let (base_url, captured) = crate::provider::test_support::spawn_sequence_server(vec![
+            crate::provider::test_support::MockHttpResponse::sse(200, body),
+        ]);
+
+        let dir = tempfile::tempdir().expect("workspace");
+        std::fs::write(dir.path().join("shot.png"), b"png-bytes").expect("image");
+
+        let mut config = NcaConfig::default();
+        config.provider.custom.api_key = Some("custom-test-key".into());
+        config.provider.custom.base_url = base_url;
+        config.provider.custom.compatibility = ProviderCompatibility::OpenAi;
+        config.provider.custom.model = "acp-test-model".into();
+
+        let provider = CustomProvider::from_config(&config).expect("provider");
+        let message = Message::user_with_parts(vec![
+            nca_common::message::ContentPart::Text {
+                text: "look".into(),
+            },
+            nca_common::message::ContentPart::Image {
+                media_type: "image/png".into(),
+                path: "shot.png".into(),
+            },
+        ]);
+        let stream = provider
+            .chat(&[message], &[], "", dir.path())
+            .await
+            .expect("chat stream");
+        let _ = collect_chunks(stream).await;
+
+        let requests = captured.lock().expect("captured");
+        let payload = requests[0].json_body();
+        let content = &payload["messages"][0]["content"];
+        assert_eq!(content[1]["type"], "image_url");
+        let url = content[1]["image_url"]["url"].as_str().expect("image url");
+        assert!(url.starts_with("data:image/png;base64,"), "{url}");
+    }
+
+    #[tokio::test]
+    async fn custom_anthropic_provider_keeps_image_blocks() {
+        let body = concat!(
+            "event: content_block_delta\n",
+            "data: {\"delta\":{\"type\":\"text_delta\",\"text\":\"saw it\"}}\n\n"
+        )
+        .to_string();
+        let (base_url, captured) = crate::provider::test_support::spawn_sequence_server(vec![
+            crate::provider::test_support::MockHttpResponse::sse(200, body),
+        ]);
+
+        let dir = tempfile::tempdir().expect("workspace");
+        std::fs::write(dir.path().join("shot.png"), b"png-bytes").expect("image");
+
+        let mut config = NcaConfig::default();
+        config.provider.custom.api_key = Some("custom-test-key".into());
+        config.provider.custom.base_url = base_url;
+        config.provider.custom.compatibility = ProviderCompatibility::Anthropic;
+        config.provider.custom.model = "acp-test-model".into();
+
+        let provider = CustomProvider::from_config(&config).expect("provider");
+        let message = Message::user_with_parts(vec![
+            nca_common::message::ContentPart::Text {
+                text: "look".into(),
+            },
+            nca_common::message::ContentPart::Image {
+                media_type: "image/png".into(),
+                path: "shot.png".into(),
+            },
+        ]);
+        let stream = provider
+            .chat(&[message], &[], "", dir.path())
+            .await
+            .expect("chat stream");
+        let _ = collect_chunks(stream).await;
+
+        let requests = captured.lock().expect("captured");
+        let payload = requests[0].json_body();
+        let content = &payload["messages"][0]["content"];
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["type"], "base64");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+    }
+
+    #[tokio::test]
     async fn anthropic_error_event_fails_the_stream() {
         let body = concat!(
             "event: error\n",

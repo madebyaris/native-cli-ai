@@ -14,8 +14,8 @@
 ## Learned Workspace Facts
 
 - Rust workspace with **7 crates**: `nca-common`, `nca-core`, `nca-runtime`, `nca-tui`, `nca-acp`, `nca-cli`, `nca-autoresearch`
-- ACP entry point is `nca acp` (crate `nca-acp`, `agent-client-protocol` 3.6, ACP v1); stdout is JSON-RPC only, logs go to stderr
-- ACP supports session new/load/list/delete, modes, model picker, approvals, `/compact`, `/rename`, `/model`, `/mode`, `available_commands_update`, `session_info_update`, and `compaction_update` when the client advertises `session.compaction`
+- ACP entry point is `nca acp` (crate `nca-acp`, `agent-client-protocol` 3.6, ACP v1 and v2); stdout is JSON-RPC only, logs go to stderr
+- ACP supports session new/load/resume/fork/close/list/delete, modes, model picker, approvals, steering, `/compact`, `/rename`, `/model`, `/mode`, `available_commands_update`, `session_info_update`, and `compaction_update` when the client advertises `session.compaction`
 - `nca acp` runs on a current-thread runtime, chosen in `crates/cli/src/main.rs` before any terminal code; `crates/acp/tests/no_terminal_ui.rs` keeps `nca-tui` and terminal crates out of `nca-acp`
 - Provider, web, and model-lookup HTTP goes through `shared_client()` in `crates/core/src/provider.rs`: built-in root certificates first, then one retry with the OS certificates on an unknown issuer. MCP HTTP keeps its own blocking client
 - Shell commands run through `crates/core/src/tools/shell.rs`: own process group, killed on cancel or timeout, output over 8,000 characters shortened, with the captured output saved to a temporary file

@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod approval;
+pub mod ask_shell;
 pub mod code_intel;
 pub mod context_view;
 pub mod cost;

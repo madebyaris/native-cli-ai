@@ -88,6 +88,10 @@ pub enum AgentEvent {
     TokensStreamed {
         delta: String,
     },
+    /// Incremental model reasoning / thinking text. Streamed as it arrives.
+    ReasoningStreamed {
+        delta: String,
+    },
     ToolCallStarted {
         call_id: String,
         tool: String,

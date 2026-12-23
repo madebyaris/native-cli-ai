@@ -8,7 +8,7 @@ Set the permission mode via CLI flag, config file, or interactive command.
 
 | Mode | Description |
 |------|-------------|
-| `default` | Same as `accept-edits`: reads, file edits, and safe shell commands run; dangerous actions prompt |
+| `default` | Ask mode: reads, file edits, and verified read-only shell commands inside the workspace run; writes, interpreters, redirects, and outside-workspace paths prompt |
 | `plan` | Read-only tools only; all writes and execution denied |
 | `accept-edits` | Reads, file edits, and safe shell commands run without asking; dangerous actions prompt |
 | `dont-ask` | Read-only tools only; no prompts (deny anything that would need asking) |
@@ -64,7 +64,7 @@ Tools are classified into categories that determine how each permission mode han
 
 ### Execution Tools (prompt only when dangerous in `default` and `accept-edits`)
 
-- `execute_bash` — runs without asking unless the command looks dangerous. nca asks when a command:
+- `execute_bash` — in `accept-edits`, runs without asking unless the command looks dangerous. In `default` (ask) mode, only verified read-only commands inside the workspace skip the prompt. nca asks in `accept-edits` when a command:
   - deletes (`rm`, `rmdir`, `unlink`, `shred`, `find -delete`, `find -exec`)
   - escalates privileges (`sudo`, `su`, `doas`)
   - rewrites or publishes git history (`git push`, `reset --hard`, `clean`, `rebase`, `branch -D`, `stash drop`, `checkout --`, `restore --`)

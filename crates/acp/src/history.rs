@@ -49,6 +49,10 @@ pub async fn replay(
                 text.push_str(&delta);
                 saw_token = true;
             }
+            AgentEvent::ReasoningStreamed { delta } => {
+                flush_text(cx, session_id, &mut text);
+                send(cx, session_id, translate::thought_chunk(delta));
+            }
             AgentEvent::ToolCallStarted {
                 call_id,
                 tool,
