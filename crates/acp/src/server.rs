@@ -87,9 +87,9 @@ impl AcpServer {
     /// the user already has open. Servers named in the workspace config win on a clash,
     /// so a local override stays authoritative.
     fn config_for_with_servers(&self, cwd: &Path, servers: &[McpServer]) -> NcaConfig {
-        // session/new is latency-sensitive. Migration already ran at process
-        // start; reloading config must not recreate cache directories.
-        let mut config = match NcaConfig::load_for_workspace_readonly(cwd) {
+        // session/new and session/load accept any workspace path, so migrate
+        // that workspace rather than only the process cwd.
+        let mut config = match NcaConfig::load_for_workspace(cwd) {
             Ok(config) => config,
             Err(error) => {
                 tracing::warn!(error = %error, workspace = %cwd.display(), "workspace config load failed; using startup config");

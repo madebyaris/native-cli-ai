@@ -9,10 +9,9 @@ use nca_common::todo::AgentTodo;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
 
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 const INDEX_FILE: &str = "sessions.idx";
 const LATEST_FILE: &str = "latest.idx";
 const LOCK_FILE: &str = "sessions.idx.lock";
@@ -25,6 +24,15 @@ struct SessionIndexFile {
     sessions: Vec<SessionSnapshot>,
     #[serde(default)]
     unreadable: Vec<String>,
+    #[serde(default)]
+    stamps: Vec<FileStamp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct FileStamp {
+    id: String,
+    modified_ns: u128,
+    len: u64,
 }
 
 /// Snapshot fields read from a session file without building `messages`.
@@ -91,18 +99,17 @@ pub fn latest_session_id(sessions_dir: &Path) -> Result<Option<String>, String> 
     if !sessions_dir.exists() {
         return Ok(None);
     }
+    let _guard = IndexLock::acquire(sessions_dir)?;
     let ids = list_session_ids(sessions_dir)?;
     if let Some(index) = read_index(sessions_dir)
-        && index.version == INDEX_VERSION
-        && index.file_count == ids.len()
-        && index.sessions.len() + index.unreadable.len() == ids.len()
+        && index_is_fresh(sessions_dir, &index, &ids)
         && let Some(id) = read_latest_pointer(sessions_dir)
+        && newest_id(&index.sessions).as_deref() == Some(id.as_str())
         && sessions_dir.join(format!("{id}.json")).is_file()
-        && index.sessions.iter().any(|snapshot| snapshot.id == id)
     {
         return Ok(Some(id));
     }
-    let (snapshots, _) = load_snapshots(sessions_dir)?;
+    let (snapshots, _) = load_snapshots_locked(sessions_dir)?;
     Ok(newest_id(&snapshots))
 }
 
@@ -124,7 +131,12 @@ pub fn upsert_snapshot(sessions_dir: &Path, snapshot: SessionSnapshot) -> Result
             .then_with(|| left.id.cmp(&right.id))
     });
     write_index_locked(sessions_dir, &snapshots, &unreadable)?;
-    maybe_write_latest_locked(sessions_dir, &snapshot, &snapshots)?;
+    match newest_id(&snapshots) {
+        Some(id) => write_latest_locked(sessions_dir, &id)?,
+        None => {
+            let _ = fs::remove_file(sessions_dir.join(LATEST_FILE));
+        }
+    }
     Ok(())
 }
 
@@ -154,9 +166,7 @@ fn load_snapshots_locked(
 ) -> Result<(Vec<SessionSnapshot>, Vec<String>), String> {
     let ids = list_session_ids(sessions_dir)?;
     if let Some(index) = read_index(sessions_dir)
-        && index.version == INDEX_VERSION
-        && index.file_count == ids.len()
-        && index.sessions.len() + index.unreadable.len() == ids.len()
+        && index_is_fresh(sessions_dir, &index, &ids)
     {
         return Ok((index.sessions, index.unreadable));
     }
@@ -200,21 +210,10 @@ fn write_index_locked(
         file_count,
         sessions: snapshots.to_vec(),
         unreadable: unreadable.to_vec(),
+        stamps: collect_stamps(sessions_dir)?,
     };
     let json = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
     atomic_write(&sessions_dir.join(INDEX_FILE), &json)
-}
-
-fn maybe_write_latest_locked(
-    sessions_dir: &Path,
-    snapshot: &SessionSnapshot,
-    snapshots: &[SessionSnapshot],
-) -> Result<(), String> {
-    let newest = newest_id(snapshots);
-    if newest.as_deref() == Some(snapshot.id.as_str()) {
-        write_latest_locked(sessions_dir, &snapshot.id)?;
-    }
-    Ok(())
 }
 
 fn write_latest_locked(sessions_dir: &Path, session_id: &str) -> Result<(), String> {
@@ -234,6 +233,51 @@ fn read_latest_pointer(sessions_dir: &Path) -> Option<String> {
 fn read_index(sessions_dir: &Path) -> Option<SessionIndexFile> {
     let json = fs::read(sessions_dir.join(INDEX_FILE)).ok()?;
     serde_json::from_slice(&json).ok()
+}
+
+fn index_is_fresh(sessions_dir: &Path, index: &SessionIndexFile, ids: &[String]) -> bool {
+    index.version == INDEX_VERSION
+        && index.file_count == ids.len()
+        && index.sessions.len() + index.unreadable.len() == ids.len()
+        && stamps_match(sessions_dir, &index.stamps, ids)
+}
+
+fn collect_stamps(sessions_dir: &Path) -> Result<Vec<FileStamp>, String> {
+    let mut stamps = Vec::new();
+    for id in list_session_ids(sessions_dir)? {
+        if let Some(stamp) = file_stamp(sessions_dir, &id) {
+            stamps.push(stamp);
+        }
+    }
+    stamps.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(stamps)
+}
+
+fn stamps_match(sessions_dir: &Path, stamps: &[FileStamp], ids: &[String]) -> bool {
+    if stamps.len() != ids.len() {
+        return false;
+    }
+    ids.iter().all(|id| {
+        let Some(current) = file_stamp(sessions_dir, id) else {
+            return false;
+        };
+        stamps.iter().any(|stamp| stamp == &current)
+    })
+}
+
+fn file_stamp(sessions_dir: &Path, id: &str) -> Option<FileStamp> {
+    let meta = fs::metadata(sessions_dir.join(format!("{id}.json"))).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(FileStamp {
+        id: id.to_string(),
+        modified_ns,
+        len: meta.len(),
+    })
 }
 
 fn newest_id(snapshots: &[SessionSnapshot]) -> Option<String> {
@@ -277,35 +321,57 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 struct IndexLock {
-    path: PathBuf,
+    file: File,
 }
 
 impl IndexLock {
     fn acquire(sessions_dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(sessions_dir).map_err(|e| e.to_string())?;
         let path = sessions_dir.join(LOCK_FILE);
-        let start = Instant::now();
-        loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path }),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    if start.elapsed() > Duration::from_secs(5) {
-                        // A crashed writer can leave the lock behind. Break it rather
-                        // than stall listing forever.
-                        let _ = fs::remove_file(&path);
-                    } else {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                }
-                Err(error) => return Err(error.to_string()),
-            }
-        }
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        lock_exclusive(&file)?;
+        Ok(Self { file })
     }
 }
 
 impl Drop for IndexLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        unlock_exclusive(&self.file);
+    }
+}
+
+fn lock_exclusive(file: &File) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+    }
+    Ok(())
+}
+
+fn unlock_exclusive(file: &File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
     }
 }
 

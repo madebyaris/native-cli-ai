@@ -4,7 +4,7 @@ Status: implemented on `cursor/fx-perf-optimizations-87a6`, based on `main` @ `d
 
 This plan records what the Astra 6.3 audit claimed, what the current tree actually does, and the changes that will land in this PR. P2 search/index and login-shell caching stay out of this PR.
 
-## Verified causes
+## Verified causes (pre-change behavior on `main` @ `d922dbe`)
 
 | Claim | Verdict | Evidence |
 |---|---|---|

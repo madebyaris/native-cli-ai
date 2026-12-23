@@ -217,6 +217,7 @@ struct WindowScan {
     window: String,
     carry: String,
     saw_bytes: bool,
+    pending_discarded_line: bool,
 }
 
 impl WindowScan {
@@ -233,6 +234,7 @@ impl WindowScan {
             window: String::new(),
             carry: String::new(),
             saw_bytes: false,
+            pending_discarded_line: false,
         }
     }
 
@@ -241,12 +243,34 @@ impl WindowScan {
             return;
         }
         self.saw_bytes = true;
-        self.carry.push_str(text);
-        while let Some(idx) = self.carry.find('\n') {
-            let line = self.carry[..=idx].to_string();
-            self.carry.drain(..=idx);
-            self.push_line(&line);
+        let mut rest = text;
+        while let Some(idx) = rest.find('\n') {
+            let piece = &rest[..=idx];
+            rest = &rest[idx + 1..];
+            if self.keep_upcoming_line() {
+                self.carry.push_str(piece);
+                let line = std::mem::take(&mut self.carry);
+                self.push_line(&line);
+            } else {
+                self.carry.clear();
+                self.pending_discarded_line = false;
+                self.total += 1;
+            }
         }
+        if !rest.is_empty() {
+            if self.keep_upcoming_line() {
+                self.carry.push_str(rest);
+            } else {
+                // Count the unfinished line later, but do not retain discarded bytes.
+                self.carry.clear();
+                self.pending_discarded_line = true;
+            }
+        }
+    }
+
+    fn keep_upcoming_line(&self) -> bool {
+        let next = self.total + 1;
+        next >= self.start_line && self.shown < self.max_lines
     }
 
     fn push_line(&mut self, line: &str) {
@@ -268,6 +292,8 @@ impl WindowScan {
         if !self.carry.is_empty() {
             let last = std::mem::take(&mut self.carry);
             self.push_line(&last);
+        } else if self.pending_discarded_line {
+            self.total += 1;
         } else if !self.saw_bytes {
             self.total = 0;
         }

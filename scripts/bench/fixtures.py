@@ -17,9 +17,20 @@ def isolate_env(home: Path) -> dict[str, str]:
     Path(env["XDG_RUNTIME_DIR"]).mkdir(parents=True, exist_ok=True)
     for key in [
         "MINIMAX_API_KEY",
+        "MINIMAX_BASE_URL",
+        "MINIMAX_MODEL",
         "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_MODEL",
         "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_MODEL",
         "OPENROUTER_API_KEY",
+        "OPENROUTER_BASE_URL",
+        "OPENROUTER_MODEL",
+        "CUSTOM_PROVIDER_API_KEY",
+        "CUSTOM_PROVIDER_BASE_URL",
+        "CUSTOM_PROVIDER_MODEL",
         "NCA_MODEL",
         "NCA_DEFAULT_PROVIDER",
     ]:

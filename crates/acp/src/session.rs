@@ -806,8 +806,12 @@ impl PumpState {
                 self.saw_token = true;
                 if first || self.text.len() >= FLUSH_BYTES {
                     self.flush();
-                    self.deadline = None;
-                    if !first {
+                    if first {
+                        // Keep the first token visible immediately, and still
+                        // persist it if the provider stalls before the next chunk.
+                        self.deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
+                    } else {
+                        self.deadline = None;
                         self.log.write().await;
                     }
                 } else if self.deadline.is_none() {

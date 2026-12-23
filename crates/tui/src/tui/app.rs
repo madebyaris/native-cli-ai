@@ -263,10 +263,16 @@ pub fn run_blocking(
     // interrupt the wait, so streamed tokens are not held until a poll timeout.
     let (wake_tx, wake_rx) = mpsc::channel::<UiWake>();
     let input_stop = Arc::new(AtomicBool::new(false));
+    let input_pause = Arc::new(AtomicBool::new(false));
     let input_stop_thread = input_stop.clone();
+    let input_pause_thread = input_pause.clone();
     let input_tx = wake_tx.clone();
-    std::thread::spawn(move || {
+    let input_thread = std::thread::spawn(move || {
         while !input_stop_thread.load(Ordering::Relaxed) {
+            if input_pause_thread.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(8));
+                continue;
+            }
             match poll(Duration::from_millis(8)) {
                 Ok(true) => match read() {
                     Ok(ev) => {
@@ -281,15 +287,20 @@ pub fn run_blocking(
             }
         }
     });
+    let state_stop = input_stop.clone();
     let state_tx = wake_tx.clone();
     let mut state_version_rx = version_rx.clone();
-    std::thread::spawn(move || {
-        loop {
-            if futures::executor::block_on(state_version_rx.changed()).is_err() {
-                break;
-            }
-            if state_tx.send(UiWake::State).is_err() {
-                break;
+    let state_thread = std::thread::spawn(move || {
+        while !state_stop.load(Ordering::Relaxed) {
+            match state_version_rx.has_changed() {
+                Ok(true) => {
+                    let _ = state_version_rx.borrow_and_update();
+                    if state_tx.send(UiWake::State).is_err() {
+                        break;
+                    }
+                }
+                Ok(false) => std::thread::sleep(Duration::from_millis(4)),
+                Err(_) => break,
             }
         }
     });
@@ -317,6 +328,8 @@ pub fn run_blocking(
             .map(|g| g.terminal_requested && !g.terminal_released)
             .unwrap_or(false);
         if release {
+            input_pause.store(true, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(16));
             restore_terminal();
             if let Ok(mut g) = state.lock() {
                 g.terminal_released = true;
@@ -337,6 +350,7 @@ pub fn run_blocking(
             while poll(Duration::from_millis(0)).unwrap_or(false) {
                 let _ = read();
             }
+            while wake_rx.try_recv().is_ok() {}
             terminal.clear()?;
             last_rendered_version = 0;
             last_rendered_size = (0, 0);
@@ -344,6 +358,7 @@ pub fn run_blocking(
                 g.terminal_released = false;
                 g.mark_dirty();
             }
+            input_pause.store(false, Ordering::Relaxed);
         }
         if workspace_files_indexing && let Ok(files) = workspace_files_rx.try_recv() {
             workspace_files = files;
@@ -3180,6 +3195,9 @@ pub fn run_blocking(
     }
 
     input_stop.store(true, Ordering::Relaxed);
+    let _ = version_tx.send(u64::MAX);
+    let _ = input_thread.join();
+    let _ = state_thread.join();
     restore_terminal();
     let _ = execute!(stdout(), MoveToColumn(0));
     Ok(())

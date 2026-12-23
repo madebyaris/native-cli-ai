@@ -27,7 +27,7 @@ python3 scripts/bench/bench.py all \
   --markdown /tmp/nca-bench.md
 ```
 
-Individual groups: `startup`, `sessions`, `resume`, `binary`, `memory`, `mcp`.
+Individual groups: `startup`, `sessions`, `resume`, `binary`, `memory`, `mcp`, `acp`.
 
 ## Methodology
 

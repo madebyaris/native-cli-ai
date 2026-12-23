@@ -22,10 +22,11 @@ futures-util = "0.3"
 serde_yaml = "0.9.34"
 regex = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
+sha2 = "0.10"
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

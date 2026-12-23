@@ -1,6 +1,5 @@
 use nca_common::config::{PermissionMode, nca_product_home, user_home_dir};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
@@ -38,16 +37,17 @@ impl SkillCatalog {
         skill_directories: &[PathBuf],
     ) -> Result<Vec<Skill>, String> {
         let key = skill_cache_key(workspace_root, skill_directories);
-        if let Some(cached) = skill_cache()
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&key).cloned())
-        {
+        if let Some(cached) = skill_cache().lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(cached_key, _)| cached_key == &key)
+                .map(|(_, skills)| skills.clone())
+        }) {
             return Ok(cached);
         }
         let skills = Self::discover_uncached(workspace_root, skill_directories)?;
         if let Ok(mut guard) = skill_cache().lock() {
-            guard.insert(key, skills.clone());
+            *guard = Some((key, skills.clone()));
         }
         Ok(skills)
     }
@@ -154,31 +154,58 @@ impl SkillCatalog {
     }
 }
 
-fn skill_cache() -> &'static Mutex<HashMap<String, Vec<Skill>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Vec<Skill>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+type SkillCache = Option<(String, Vec<Skill>)>;
+
+fn skill_cache() -> &'static Mutex<SkillCache> {
+    static CACHE: OnceLock<Mutex<SkillCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 fn skill_cache_key(workspace_root: &Path, skill_directories: &[PathBuf]) -> String {
     let mut key = workspace_root.display().to_string();
-    for dir in skill_directories {
-        key.push('|');
-        key.push_str(&dir.display().to_string());
-        if let Ok(modified) = std::fs::metadata(dir).and_then(|m| m.modified())
-            && let Ok(age) = modified.duration_since(SystemTime::UNIX_EPOCH)
-        {
-            key.push('@');
-            key.push_str(&age.as_secs().to_string());
-        }
+    append_stamp(&mut key, workspace_root);
+    append_stamp(&mut key, &workspace_root.join("AGENTS.md"));
+    if let Some(product) = nca_product_home() {
+        append_tree_stamp(&mut key, &product.join("skills"));
     }
-    if let Ok(modified) =
-        std::fs::metadata(workspace_root.join("AGENTS.md")).and_then(|m| m.modified())
-        && let Ok(age) = modified.duration_since(SystemTime::UNIX_EPOCH)
-    {
-        key.push_str("|agents@");
-        key.push_str(&age.as_secs().to_string());
+    if let Some(home) = user_home_dir() {
+        append_tree_stamp(&mut key, &home.join(".nca/skills"));
+        append_tree_stamp(&mut key, &home.join(".claude/skills"));
+    }
+    for dir in skill_directories {
+        let path = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            workspace_root.join(dir)
+        };
+        append_tree_stamp(&mut key, &path);
     }
     key
+}
+
+fn append_stamp(key: &mut String, path: &Path) {
+    key.push('|');
+    key.push_str(&path.display().to_string());
+    if let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified())
+        && let Ok(age) = modified.duration_since(SystemTime::UNIX_EPOCH)
+    {
+        key.push('@');
+        key.push_str(&age.as_nanos().to_string());
+    }
+}
+
+fn append_tree_stamp(key: &mut String, root: &Path) {
+    append_stamp(key, root);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        append_stamp(key, &path);
+        if path.is_dir() {
+            append_stamp(key, &path.join("SKILL.md"));
+        }
+    }
 }
 
 impl Skill {

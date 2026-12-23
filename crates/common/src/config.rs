@@ -659,9 +659,13 @@ pub fn resolve_sessions_dir_for_read(config: &NcaConfig, workspace_root: &Path) 
     if sessions_dir_has_json(&primary) {
         return primary;
     }
-    let legacy = workspace_root.join(".nca").join("sessions");
-    if legacy != primary && sessions_dir_has_json(&legacy) {
-        return legacy;
+    // Legacy fallback applies only to the default store. A custom history_dir
+    // must keep using the configured location even when it is empty.
+    if config.session.history_dir == Path::new(".nca/sessions") {
+        let legacy = workspace_root.join(".nca").join("sessions");
+        if legacy != primary && sessions_dir_has_json(&legacy) {
+            return legacy;
+        }
     }
     primary
 }
