@@ -152,8 +152,9 @@ const NON_VERIFICATION_COMMANDS: &[&str] = &[
 /// program counts, such as `python3 build.py`: the model has seen what its change does, and asking
 /// again would send the whole conversation twice more.
 pub(crate) fn verifies_edit(command: &str) -> bool {
-    // `2>&1` and `&>` redirect output. Their `&` does not separate commands.
-    let steps = steps(&command.replace(">&", ">").replace("&>", ">"));
+    // `2>&1` redirects stderr to stdout in POSIX `sh`; its `&` does not separate commands.
+    // Non-POSIX `&>` is intentionally left unnormalized because `sh -lc` parses `&` as backgrounding.
+    let steps = steps(&command.replace("2>&1", " "));
     if steps.iter().any(|step| is_check(step)) {
         return runs_validation(command);
     }
@@ -212,10 +213,7 @@ fn program(step: &str) -> impl Iterator<Item = &str> {
 /// The check has to decide the exit status of the whole line, so one that is piped into another
 /// command, followed by `||`, or followed by a separate statement does not count.
 fn runs_validation(command: &str) -> bool {
-    let command = command
-        .replace("2>&1", " ")
-        .replace(">&", " ")
-        .replace("&>", " ");
+    let command = command.replace("2>&1", " ");
     let Some(last) = command
         .split(['\n', ';'])
         .map(str::trim)
@@ -259,7 +257,7 @@ mod allowlist_tests {
             "python3 - <<'EOF'\nimport routes\nEOF",
             "cat > t.py <<EOF\nprint(1)\nEOF\npython3 t.py",
             "python3 -c \"import json; json.load(open('a.json'))\"",
-            "cargo test &>test.log",
+            "cargo test >test.log 2>&1",
         ] {
             assert!(verifies_edit(command), "{command}");
         }
@@ -272,6 +270,7 @@ mod allowlist_tests {
             "cat > t.py <<'EOF'\nimport os\nEOF",
             "cargo test 2>&1 | tail -20",
             "cargo test || true",
+            "cargo test &>test.log",
             "mkdir -p tmp && touch tmp/a",
             "rm -f tmp/a && sleep 1",
         ] {
@@ -289,6 +288,7 @@ mod allowlist_tests {
             "CI=1 RUST_LOG=off cargo clippy --workspace",
             "npm run test:unit",
             "npm ci; node --test tests/",
+            "cargo test >test.log 2>&1",
         ] {
             assert!(runs_validation(command), "{command}");
         }
@@ -302,6 +302,7 @@ mod allowlist_tests {
             "cargo test || true",
             "cargo test; echo done",
             "cargo test &",
+            "cargo test &>test.log",
         ] {
             assert!(!runs_validation(command), "{command}");
         }
