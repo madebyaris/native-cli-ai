@@ -238,6 +238,19 @@ impl AgentLoop {
             .unwrap_or_default()
     }
 
+    fn has_pending_steers(&self) -> bool {
+        self.steer_queue
+            .lock()
+            .map(|queue| !queue.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn clear_steers(&self) {
+        if let Ok(mut queue) = self.steer_queue.lock() {
+            queue.clear();
+        }
+    }
+
     pub fn set_provider_kind(&mut self, kind: nca_common::config::ProviderKind) {
         self.provider_kind = Some(kind);
     }
@@ -354,6 +367,7 @@ impl AgentLoop {
 
         let final_text = loop {
             if self.is_cancelled() {
+                self.clear_steers();
                 self.emit(AgentEvent::Error {
                     message: "Run cancelled".into(),
                 })
@@ -481,6 +495,11 @@ impl AgentLoop {
                     content: model_turn.text.clone(),
                 })
                 .await;
+                // A steer that arrived during this final model call belongs to
+                // this turn. Continue so the next iteration applies it.
+                if self.has_pending_steers() {
+                    continue;
+                }
                 break model_turn.text;
             }
 
@@ -680,6 +699,7 @@ impl AgentLoop {
             .await;
         }
 
+        self.clear_steers();
         self.emit(AgentEvent::BusyStateChanged {
             state: BusyState::Idle,
         })

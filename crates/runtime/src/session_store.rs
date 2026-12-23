@@ -18,6 +18,7 @@ impl SessionStore {
     }
 
     pub async fn save(&self, session: &SessionState) -> Result<(), SessionStoreError> {
+        validate_session_id(&session.meta.id)?;
         let path = self.sessions_dir.join(format!("{}.json", session.meta.id));
         let json = serde_json::to_string(session)
             .map_err(|e| SessionStoreError::Serialize(e.to_string()))?;
@@ -34,6 +35,7 @@ impl SessionStore {
     }
 
     pub async fn load(&self, session_id: &str) -> Result<SessionState, SessionStoreError> {
+        validate_session_id(session_id)?;
         self.read(session_id).await
     }
 
@@ -108,6 +110,7 @@ impl SessionStore {
     /// Remove the persisted state and event log for one session. Missing files
     /// are fine: deleting a session that was never saved is a no-op.
     pub async fn delete(&self, session_id: &str) -> Result<(), SessionStoreError> {
+        validate_session_id(session_id)?;
         for suffix in [".json", ".events.jsonl"] {
             let path = self.sessions_dir.join(format!("{session_id}{suffix}"));
             match tokio::fs::remove_file(&path).await {
@@ -135,6 +138,22 @@ pub enum SessionStoreError {
     Serialize(String),
     #[error("Deserialization error: {0}")]
     Deserialize(String),
+    #[error("invalid session id '{0}'")]
+    InvalidId(String),
+}
+
+/// Session ids become file names. Reject path separators and `..` so a client
+/// cannot read or write outside the sessions directory.
+pub fn validate_session_id(session_id: &str) -> Result<(), SessionStoreError> {
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+        || session_id.contains('\0')
+    {
+        return Err(SessionStoreError::InvalidId(session_id.to_string()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -148,5 +167,18 @@ mod not_found_tests {
         let error = store.load("nope-1").await.expect_err("missing session");
         assert!(matches!(error, SessionStoreError::NotFound(ref id) if id == "nope-1"));
         assert!(error.to_string().contains("nca sessions"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rejects_session_ids_that_escape_the_sessions_directory() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SessionStore::new(dir.path());
+        for id in ["../etc/passwd", "a/b", "a\\b", ".."] {
+            let error = store.load(id).await.expect_err(id);
+            assert!(
+                matches!(error, SessionStoreError::InvalidId(_)),
+                "{id}: {error}"
+            );
+        }
     }
 }

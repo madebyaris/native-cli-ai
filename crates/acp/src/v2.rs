@@ -6,11 +6,11 @@ use crate::session::write_image;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v2::{
     AgentCapabilities, CancelSessionNotification, CloseSessionRequest, CloseSessionResponse,
-    ContentBlock, ContentChunk, ForkSessionRequest, ForkSessionResponse, IdleStateUpdate,
-    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
-    ListSessionsResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptCapabilities, PromptImageCapabilities, PromptRequest,
-    PromptResponse, ReplayFrom, RequestPermissionOutcome, RequestPermissionRequest,
+    ContentBlock, ContentChunk, DeleteSessionRequest, DeleteSessionResponse, ForkSessionRequest,
+    ForkSessionResponse, IdleStateUpdate, Implementation, InitializeRequest, InitializeResponse,
+    ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
+    PermissionOption, PermissionOptionKind, PromptCapabilities, PromptImageCapabilities,
+    PromptRequest, PromptResponse, ReplayFrom, RequestPermissionOutcome, RequestPermissionRequest,
     ResumeSessionRequest, ResumeSessionResponse, RunningStateUpdate, SessionCapabilities,
     SessionConfigOption, SessionDeleteCapabilities, SessionForkCapabilities, SessionId,
     SessionInfo, SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
@@ -18,7 +18,7 @@ use agent_client_protocol::schema::v2::{
 };
 use agent_client_protocol::{Agent, Client, Error, Responder, V2ConnectionTo};
 use nca_common::config::{NcaConfig, PermissionMode};
-use nca_common::event::AgentEvent;
+use nca_common::event::{AgentEvent, EventEnvelope};
 use nca_common::message::ImageAttachment;
 use nca_common::tool::ToolCall;
 use nca_core::approval::{ApprovalHandler, ApprovalVerdict, suggest_allow_pattern};
@@ -104,6 +104,15 @@ pub fn agent(server: Arc<AcpServer>) -> impl agent_client_protocol::ConnectTo<Cl
         .on_receive_request(
             {
                 let s = s.clone();
+                async move |request: DeleteSessionRequest,
+                            responder: Responder<DeleteSessionResponse>,
+                            _cx| { s.delete(request, responder).await }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let s = s.clone();
                 async move |request: ForkSessionRequest,
                             responder: Responder<ForkSessionResponse>,
                             cx: V2ConnectionTo<Client>| {
@@ -156,12 +165,22 @@ struct V2Slot {
     supervisor: Mutex<Option<Supervisor>>,
     busy: AtomicBool,
     active: AtomicBool,
-    cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// Approval cancel flag and the agent's cancel handle. Kept outside the
+    /// supervisor mutex so cancel/close can interrupt a turn that holds it.
+    cancel: std::sync::Mutex<Option<CancelFlags>>,
     steer: Mutex<Option<Arc<std::sync::Mutex<Vec<String>>>>>,
     events: Mutex<Option<tokio::sync::mpsc::Receiver<AgentEvent>>>,
+    event_id: AtomicU64,
+    model_catalog: Mutex<Vec<String>>,
+    safe: bool,
     thought_id: Mutex<String>,
     answer_id: Mutex<String>,
     cx: V2ConnectionTo<Client>,
+}
+
+struct CancelFlags {
+    approval: Arc<AtomicBool>,
+    agent: Arc<AtomicBool>,
 }
 
 impl V2Server {
@@ -232,6 +251,11 @@ impl V2Server {
             }
         };
         if slot.busy.load(Ordering::SeqCst) {
+            if !images.is_empty() {
+                return responder.respond_with_error(
+                    Error::invalid_params().data("images cannot be steered into a running turn"),
+                );
+            }
             if slot.steer(&text).await {
                 let message_id = self.message_id("user");
                 return responder.respond(PromptResponse::new(message_id));
@@ -243,6 +267,11 @@ impl V2Server {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
+            if !images.is_empty() {
+                return responder.respond_with_error(
+                    Error::invalid_params().data("images cannot be steered into a running turn"),
+                );
+            }
             if slot.steer(&text).await {
                 let message_id = self.message_id("user");
                 return responder.respond(PromptResponse::new(message_id));
@@ -301,6 +330,9 @@ impl V2Server {
         }
         let cwd = request.cwd.0.clone();
         let session_id = request.session_id.0.to_string();
+        if let Err(error) = nca_runtime::session_store::validate_session_id(&session_id) {
+            return responder.respond_with_error(Error::invalid_params().data(error.to_string()));
+        }
         match self.attach(&session_id, cwd, cx.clone(), true).await {
             Ok(slot) => {
                 if matches!(request.replay_from, Some(ReplayFrom::Start(_))) {
@@ -323,15 +355,51 @@ impl V2Server {
         request: CloseSessionRequest,
         responder: Responder<CloseSessionResponse>,
     ) -> Result<(), Error> {
-        if let Some(slot) = self
-            .sessions
-            .lock()
-            .await
-            .remove(request.session_id.0.as_ref())
-        {
+        let session_id = request.session_id.0.to_string();
+        if let Err(error) = nca_runtime::session_store::validate_session_id(&session_id) {
+            return responder.respond_with_error(Error::invalid_params().data(error.to_string()));
+        }
+        if let Some(slot) = self.sessions.lock().await.remove(&session_id) {
             slot.close().await;
         }
         responder.respond(CloseSessionResponse::new())
+    }
+
+    async fn delete(
+        &self,
+        request: DeleteSessionRequest,
+        responder: Responder<DeleteSessionResponse>,
+    ) -> Result<(), Error> {
+        let session_id = request.session_id.0.to_string();
+        if let Err(error) = nca_runtime::session_store::validate_session_id(&session_id) {
+            return responder.respond_with_error(Error::invalid_params().data(error.to_string()));
+        }
+        if let Some(slot) = self.sessions.lock().await.get(&session_id).cloned()
+            && slot.busy.load(Ordering::SeqCst)
+        {
+            return responder.respond_with_error(
+                Error::internal_error().data("cannot delete a session while a prompt is running"),
+            );
+        }
+        let slot = self.sessions.lock().await.remove(&session_id);
+        let cwd = match &slot {
+            Some(slot) => slot.cwd.clone(),
+            None => match crate::server::find_session_workspace(&session_id) {
+                Some(cwd) => cwd,
+                None => {
+                    return responder.respond_with_error(
+                        Error::internal_error().data(format!("unknown session `{session_id}`")),
+                    );
+                }
+            },
+        };
+        if let Some(slot) = slot {
+            slot.close().await;
+        }
+        if let Err(error) = self.store(&cwd).delete(&session_id).await {
+            return responder.respond_with_error(Error::internal_error().data(error.to_string()));
+        }
+        responder.respond(DeleteSessionResponse::new())
     }
 
     async fn fork(
@@ -393,6 +461,9 @@ impl V2Server {
             return responder.respond(crate::steer::SteerResponse::failed("unknown session"));
         };
         let text = request.prompt_text();
+        if text.trim().is_empty() {
+            return responder.respond(crate::steer::SteerResponse::failed("empty steering text"));
+        }
         if slot.steer(&text).await {
             return responder.respond(crate::steer::SteerResponse::injected());
         }
@@ -404,6 +475,10 @@ impl V2Server {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
+            // Lost the race with another prompt. Retry the inject once.
+            if slot.steer(&text).await {
+                return responder.respond(crate::steer::SteerResponse::injected());
+            }
             return responder.respond(crate::steer::SteerResponse::failed("session is busy"));
         }
         let thought_id = self.message_id("thought");
@@ -421,7 +496,7 @@ impl V2Server {
 
     async fn cancel(&self, notification: CancelSessionNotification) -> Result<(), Error> {
         if let Some(slot) = self.slot(&notification.session_id).await {
-            slot.cancel().await;
+            slot.cancel();
         }
         Ok(())
     }
@@ -448,13 +523,17 @@ impl V2Server {
             supervisor: Mutex::new(None),
             busy: AtomicBool::new(false),
             active: AtomicBool::new(true),
-            cancel: Mutex::new(None),
+            cancel: std::sync::Mutex::new(None),
             steer: Mutex::new(None),
             events: Mutex::new(None),
+            event_id: AtomicU64::new(0),
+            model_catalog: Mutex::new(Vec::new()),
+            safe: self.inner.safe_mode(),
             thought_id: Mutex::new(String::new()),
             answer_id: Mutex::new(String::new()),
             cx,
         });
+        slot.load_model_catalog().await;
         slot.ensure_supervisor(false).await?;
         self.sessions.lock().await.insert(id, slot.clone());
         Ok(slot)
@@ -470,6 +549,8 @@ impl V2Server {
         let cwd = cwd
             .canonicalize()
             .map_err(|e| format!("invalid workspace path {}: {e}", cwd.display()))?;
+        nca_runtime::session_store::validate_session_id(session_id)
+            .map_err(|error| error.to_string())?;
         if let Some(existing) = self.sessions.lock().await.get(session_id).cloned() {
             existing.active.store(true, Ordering::SeqCst);
             existing.ensure_supervisor(true).await?;
@@ -497,14 +578,19 @@ impl V2Server {
             supervisor: Mutex::new(None),
             busy: AtomicBool::new(false),
             active: AtomicBool::new(true),
-            cancel: Mutex::new(None),
+            cancel: std::sync::Mutex::new(None),
             steer: Mutex::new(None),
             events: Mutex::new(None),
+            event_id: AtomicU64::new(0),
+            model_catalog: Mutex::new(Vec::new()),
+            safe: self.inner.safe_mode(),
             thought_id: Mutex::new(String::new()),
             answer_id: Mutex::new(String::new()),
             cx,
         });
+        slot.load_model_catalog().await;
         slot.ensure_supervisor(resume).await?;
+        slot.restore_event_id().await;
         self.sessions
             .lock()
             .await
@@ -524,6 +610,8 @@ impl V2Server {
             .canonicalize()
             .map_err(|e| e.to_string())?;
         let source_id = request.session_id.0.to_string();
+        nca_runtime::session_store::validate_session_id(&source_id)
+            .map_err(|error| error.to_string())?;
         if let Some(source) = self.sessions.lock().await.get(&source_id).cloned() {
             if source.busy.load(Ordering::SeqCst) {
                 return Err("cannot fork a session while a prompt is running".into());
@@ -538,6 +626,18 @@ impl V2Server {
             .load(&source_id)
             .await
             .map_err(|e| format!("cannot load session {source_id}: {e}"))?;
+        let session_workspace = state
+            .meta
+            .workspace
+            .canonicalize()
+            .unwrap_or_else(|_| state.meta.workspace.clone());
+        if session_workspace != cwd {
+            return Err(format!(
+                "session {source_id} belongs to {}, not {}",
+                state.meta.workspace.display(),
+                cwd.display()
+            ));
+        }
         let new_id = format!(
             "acp-{}-{}-{}",
             chrono::Utc::now().timestamp_micros(),
@@ -547,6 +647,8 @@ impl V2Server {
         state.meta.id = new_id.clone();
         state.meta.parent_session_id = Some(source_id.clone());
         state.meta.child_session_ids.clear();
+        state.meta.created_at = chrono::Utc::now();
+        state.meta.updated_at = state.meta.created_at;
         store
             .save(&state)
             .await
@@ -581,11 +683,43 @@ impl V2Server {
 }
 
 impl V2Slot {
+    async fn load_model_catalog(&self) {
+        let config = self.config.lock().await.clone();
+        let saved = nca_runtime::model_limits_api::cached_provider_model_ids(&config);
+        if !saved.is_empty() {
+            *self.model_catalog.lock().await = saved;
+            return;
+        }
+        let fetch = nca_runtime::model_limits_api::fetch_provider_model_ids(&config);
+        if let Ok(ids) = tokio::time::timeout(std::time::Duration::from_millis(800), fetch).await
+            && !ids.is_empty()
+        {
+            *self.model_catalog.lock().await = ids;
+        }
+    }
+
+    async fn restore_event_id(&self) {
+        let config = self.config.lock().await.clone();
+        let path = nca_common::config::resolve_sessions_dir(&config, &self.cwd)
+            .join(format!("{}.events.jsonl", self.id));
+        let Ok(text) = tokio::fs::read_to_string(path).await else {
+            return;
+        };
+        let last = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<EventEnvelope>(line).ok())
+            .map(|envelope| envelope.id)
+            .max()
+            .unwrap_or(0);
+        self.event_id.store(last, Ordering::SeqCst);
+    }
+
     async fn config_options(&self) -> Vec<SessionConfigOption> {
         let config = self.config.lock().await.clone();
         let model = config.provider.active_model().to_string();
         let mode = config.permissions.mode;
-        let v1 = options::config_options(&config, &model, mode, &[]);
+        let catalog = self.model_catalog.lock().await.clone();
+        let v1 = options::config_options(&config, &model, mode, &catalog);
         let value = serde_json::to_value(v1).unwrap_or_default();
         let mut mapped = Vec::new();
         if let Some(items) = value.as_array() {
@@ -644,18 +778,39 @@ impl V2Slot {
             .unwrap_or(false)
     }
 
-    async fn cancel(&self) {
-        if let Some(flag) = self.cancel.lock().await.as_ref() {
-            flag.store(true, Ordering::SeqCst);
+    fn cancel(&self) {
+        if let Ok(guard) = self.cancel.lock()
+            && let Some(flags) = guard.as_ref()
+        {
+            flags.approval.store(true, Ordering::SeqCst);
+            flags.agent.store(true, Ordering::SeqCst);
         }
-        if let Some(sup) = self.supervisor.lock().await.as_ref() {
-            sup.request_cancel();
+    }
+
+    fn reset_cancel(&self) {
+        if let Ok(guard) = self.cancel.lock()
+            && let Some(flags) = guard.as_ref()
+        {
+            flags.approval.store(false, Ordering::SeqCst);
+            flags.agent.store(false, Ordering::SeqCst);
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().map(|flags| {
+                    flags.approval.load(Ordering::SeqCst) || flags.agent.load(Ordering::SeqCst)
+                })
+            })
+            .unwrap_or(false)
     }
 
     async fn close(&self) {
         self.active.store(false, Ordering::SeqCst);
-        self.cancel().await;
+        self.cancel();
         for _ in 0..50 {
             if !self.busy.load(Ordering::SeqCst) {
                 break;
@@ -683,7 +838,7 @@ impl V2Slot {
             Supervisor::resume_with_ipc(
                 config,
                 &self.cwd,
-                self.inner_safe(),
+                self.safe,
                 true,
                 &self.id,
                 Some(Arc::new(handler)),
@@ -696,7 +851,7 @@ impl V2Slot {
                 config,
                 workspace_root: self.cwd.clone(),
                 state_root: None,
-                safe_mode: false,
+                safe_mode: self.safe,
                 interactive_approvals: true,
                 session_id: Some(self.id.clone()),
                 approval_handler: Some(Arc::new(handler)),
@@ -706,16 +861,17 @@ impl V2Slot {
             .await
             .map_err(|e| e.to_string())?
         };
-        *self.cancel.lock().await = Some(cancel);
+        if let Ok(mut guard) = self.cancel.lock() {
+            *guard = Some(CancelFlags {
+                approval: cancel,
+                agent: sup.cancel_handle(),
+            });
+        }
         *self.steer.lock().await = Some(sup.steer_queue());
         let mut handle = sup.take_handle();
         *self.events.lock().await = handle.take_event_rx();
         *self.supervisor.lock().await = Some(sup);
         Ok(())
-    }
-
-    fn inner_safe(&self) -> bool {
-        false
     }
 
     async fn run_turn(
@@ -743,12 +899,7 @@ impl V2Slot {
         }
         *self.thought_id.lock().await = thought_id;
         *self.answer_id.lock().await = answer_id;
-        let cancelled = self
-            .cancel
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst));
+        self.reset_cancel();
         let result = {
             let mut guard = self.supervisor.lock().await;
             let Some(sup) = guard.as_mut() else {
@@ -766,6 +917,7 @@ impl V2Slot {
             }
         };
         self.drain_events().await;
+        let cancelled = self.is_cancelled();
         let stop = if cancelled
             || result
                 .as_ref()
@@ -791,6 +943,7 @@ impl V2Slot {
             return;
         };
         while let Ok(event) = rx.try_recv() {
+            self.persist_event(&event).await;
             match event {
                 AgentEvent::ReasoningStreamed { delta } => {
                     let _ = send_update(
@@ -840,6 +993,29 @@ impl V2Slot {
         }
     }
 
+    async fn persist_event(&self, event: &AgentEvent) {
+        let id = self.event_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let envelope = EventEnvelope::new(id, event.clone());
+        let Ok(line) = serde_json::to_string(&envelope) else {
+            return;
+        };
+        let config = self.config.lock().await.clone();
+        let dir = nca_common::config::resolve_sessions_dir(&config, &self.cwd);
+        let path = dir.join(format!("{}.events.jsonl", self.id));
+        if tokio::fs::create_dir_all(&dir).await.is_err() {
+            return;
+        }
+        use tokio::io::AsyncWriteExt;
+        if let Ok(mut file) = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await
+        {
+            let _ = file.write_all(format!("{line}\n").as_bytes()).await;
+        }
+    }
+
     async fn replay_history(&self) {
         let config = self.config.lock().await.clone();
         let path = nca_common::config::resolve_sessions_dir(&config, &self.cwd)
@@ -847,41 +1023,57 @@ impl V2Slot {
         let Ok(text) = tokio::fs::read_to_string(path).await else {
             return;
         };
+        let mut thought_id = String::new();
+        let mut answer_id = String::new();
+        let mut message_seq = 0u64;
         for line in text.lines() {
-            let Ok(envelope) = serde_json::from_str::<nca_common::event::EventEnvelope>(line)
-            else {
+            let Ok(envelope) = serde_json::from_str::<EventEnvelope>(line) else {
                 continue;
             };
             match envelope.event {
                 AgentEvent::MessageReceived { role, content } if role == "user" => {
+                    message_seq += 1;
+                    let user_id = format!("replay-user-{message_seq}");
                     let _ = send_update(
                         &self.cx,
                         &self.id,
                         SessionUpdate::UserMessageChunk(ContentChunk::new(
                             ContentBlock::from(content),
-                            format!("replay-{}", envelope.id),
+                            user_id,
                         )),
                     );
                 }
                 AgentEvent::TokensStreamed { delta } => {
+                    if answer_id.is_empty() {
+                        message_seq += 1;
+                        answer_id = format!("replay-agent-{message_seq}");
+                    }
                     let _ = send_update(
                         &self.cx,
                         &self.id,
                         SessionUpdate::AgentMessageChunk(ContentChunk::new(
                             ContentBlock::from(delta),
-                            format!("replay-{}", envelope.id),
+                            answer_id.clone(),
                         )),
                     );
                 }
                 AgentEvent::ReasoningStreamed { delta } => {
+                    if thought_id.is_empty() {
+                        message_seq += 1;
+                        thought_id = format!("replay-thought-{message_seq}");
+                    }
                     let _ = send_update(
                         &self.cx,
                         &self.id,
                         SessionUpdate::AgentThoughtChunk(ContentChunk::new(
                             ContentBlock::from(delta),
-                            format!("replay-{}", envelope.id),
+                            thought_id.clone(),
                         )),
                     );
+                }
+                AgentEvent::MessageReceived { role, .. } if role == "assistant" => {
+                    answer_id.clear();
+                    thought_id.clear();
                 }
                 _ => {}
             }

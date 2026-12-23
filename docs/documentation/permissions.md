@@ -64,7 +64,7 @@ Tools are classified into categories that determine how each permission mode han
 
 ### Execution Tools (prompt only when dangerous in `default` and `accept-edits`)
 
-- `execute_bash` — in `accept-edits`, runs without asking unless the command looks dangerous. In `default` (ask) mode, only verified read-only commands inside the workspace skip the prompt. nca asks in `accept-edits` when a command:
+- `execute_bash` — in `accept-edits`, runs without asking unless the command looks dangerous. In `default` (ask) mode, only verified read-only commands inside the workspace skip the prompt. Environment prefixes, shell expansions, `sed`, mutating `git`/`find`/`sort`, and symlinks that leave the workspace always prompt. nca asks in `accept-edits` when a command:
   - deletes (`rm`, `rmdir`, `unlink`, `shred`, `find -delete`, `find -exec`)
   - escalates privileges (`sudo`, `su`, `doas`)
   - rewrites or publishes git history (`git push`, `reset --hard`, `clean`, `rebase`, `branch -D`, `stash drop`, `checkout --`, `restore --`)

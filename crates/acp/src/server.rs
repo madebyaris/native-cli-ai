@@ -83,6 +83,10 @@ impl AcpServer {
         self.config_for(cwd)
     }
 
+    pub(crate) fn safe_mode(&self) -> bool {
+        self.safe
+    }
+
     fn config_for(&self, cwd: &Path) -> NcaConfig {
         self.config_for_with_servers(cwd, &[])
     }
@@ -493,6 +497,9 @@ impl AcpServer {
         cx: ConnectionTo<Client>,
     ) -> Result<(), Error> {
         let session_id = request.session_id.0.to_string();
+        if let Err(message) = reject_session_id(&session_id) {
+            return responder.respond_with_error(Error::invalid_params().data(message));
+        }
         match self
             .resume_without_replay(&session_id, &request.cwd, cx.clone(), &request.mcp_servers)
             .await
@@ -536,6 +543,9 @@ impl AcpServer {
         responder: Responder<CloseSessionResponse>,
     ) -> Result<(), Error> {
         let id = request.session_id.0.to_string();
+        if let Err(message) = reject_session_id(&id) {
+            return responder.respond_with_error(Error::invalid_params().data(message));
+        }
         if let Some(slot) = self.sessions.lock().await.remove(&id) {
             slot.close().await;
             self.known_sessions
@@ -665,6 +675,7 @@ impl AcpServer {
     ) -> Result<Arc<SessionSlot>, String> {
         let cwd = canonicalize(&request.cwd)?;
         let source_id = request.session_id.0.to_string();
+        reject_session_id(&source_id)?;
         if let Some(source) = self.session(&request.session_id).await {
             if source.busy.load(Ordering::SeqCst) {
                 return Err("cannot fork a session while a prompt is running".into());
@@ -740,6 +751,9 @@ impl AcpServer {
         responder: Responder<DeleteSessionResponse>,
     ) -> Result<(), Error> {
         let id = request.session_id.0.to_string();
+        if let Err(message) = reject_session_id(&id) {
+            return responder.respond_with_error(Error::invalid_params().data(message));
+        }
         if let Some(slot) = self.session(&request.session_id).await
             && slot.busy.load(Ordering::SeqCst)
         {
@@ -836,7 +850,7 @@ fn send_available_commands(cx: &ConnectionTo<Client>, session_id: &str) {
 /// session first, look through the per-workspace session folders under the
 /// product home. Custom absolute history dirs are not covered; those clients
 /// must list first.
-fn find_session_workspace(session_id: &str) -> Option<PathBuf> {
+pub(crate) fn find_session_workspace(session_id: &str) -> Option<PathBuf> {
     let home = nca_common::config::nca_product_home()?;
     let entries = std::fs::read_dir(home.join("workspaces")).ok()?;
     for entry in entries.flatten() {
@@ -869,6 +883,10 @@ async fn last_event_id_for(slot: &SessionSlot) -> u64 {
         .map(|envelope| envelope.id)
         .max()
         .unwrap_or(0)
+}
+
+fn reject_session_id(session_id: &str) -> Result<(), String> {
+    nca_runtime::session_store::validate_session_id(session_id).map_err(|error| error.to_string())
 }
 
 fn new_session_id() -> String {

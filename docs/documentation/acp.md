@@ -176,7 +176,9 @@ Footprint varies by about ±0.2 MB between runs.
 ## Limits
 
 - A client that asks for v2 is served v2. A client that asks for v1 is served v1.
-- One prompt at a time per session; a second concurrent prompt is rejected.
+- One prompt at a time per session. On v2, a second `session/prompt` or
+  `_session/steering` during a running turn injects text into that turn.
+  Images cannot be steered; an empty steering prompt is rejected.
 - Client-provided `mcpServers` in `session/new` are accepted but not connected;
   nca uses the MCP servers from its own config.
 - The client's `fs/*` capability is not used yet: nca reads and writes the

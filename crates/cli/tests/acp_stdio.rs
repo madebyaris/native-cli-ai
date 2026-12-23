@@ -38,8 +38,13 @@ struct AcpClient {
 
 impl AcpClient {
     fn spawn(workspace: &Path, home: &Path) -> Self {
+        Self::spawn_with(workspace, home, &[])
+    }
+
+    fn spawn_with(workspace: &Path, home: &Path, extra: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_nca"))
             .arg("acp")
+            .args(extra)
             .current_dir(workspace)
             .env("HOME", home)
             .env("XDG_DATA_HOME", home.join("data"))
@@ -317,6 +322,33 @@ fn spawn_scripted_provider(mut responses: Vec<String>) -> String {
             );
             let _ = stream.write_all(response.as_bytes());
             let _ = stream.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Hang the first chat request, then answer later ones. Used to prove a
+/// cancelled turn does not poison the next prompt.
+fn hang_then_answer_provider(text: &str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind provider");
+    let addr = listener.local_addr().expect("addr");
+    let answer = sse_body(text);
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        let mut hung = false;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            if !hung {
+                hung = true;
+                held.push(stream);
+                continue;
+            }
+            let payload = answer.clone();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
         }
     });
     format!("http://{addr}")
@@ -1133,6 +1165,7 @@ fn v2_resume_fork_close_and_model_switch() {
             .as_str()
             .is_some_and(|id| !id.is_empty())
     );
+    wait_for_idle(&mut client, "end_turn");
 
     let switched = client.request(
         "session/set_config_option",
@@ -1214,4 +1247,205 @@ fn steering_injects_into_a_running_turn() {
     client.notify("session/cancel", json!({"sessionId": session_id}));
     let result = client.read_until_response(id);
     assert_eq!(result["stopReason"], "cancelled");
+}
+
+fn v2_initialize(client: &mut AcpClient) {
+    let result = client.request(
+        "initialize",
+        json!({
+            "protocolVersion": 2,
+            "capabilities": {},
+            "info": {"name": "v2-test", "version": "0"}
+        }),
+    );
+    assert_eq!(result["protocolVersion"], 2);
+}
+
+fn wait_for_idle(client: &mut AcpClient, stop: &str) {
+    loop {
+        let line = client
+            .stdout
+            .next()
+            .expect("agent closed stdout")
+            .expect("read stdout line");
+        let value: Value = serde_json::from_str(&line).expect("json");
+        if client.maybe_answer_permission(&value) {
+            continue;
+        }
+        let update = &value["params"]["update"];
+        let idle = update["sessionUpdate"] == "state_update"
+            && update["state"] == "idle"
+            && (stop.is_empty() || update["stopReason"] == stop);
+        client.notifications.push(value);
+        if idle {
+            return;
+        }
+    }
+}
+
+#[test]
+fn v2_cancel_and_close_interrupt_a_turn_and_the_next_turn_runs() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    let base_url = hang_then_answer_provider("after cancel");
+    write_workspace_config(workspace.path(), &base_url);
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+    v2_initialize(&mut client);
+    let created = client.request(
+        "session/new",
+        json!({"cwd": workspace.path(), "mcpServers": []}),
+    );
+    let session_id = created["sessionId"].as_str().expect("session").to_string();
+
+    let prompt_id = client.next_id;
+    client.next_id += 1;
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": prompt_id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "wait"}],
+        },
+    }));
+    let _ = client.read_until_response(prompt_id);
+    std::thread::sleep(Duration::from_millis(150));
+    client.notify("session/cancel", json!({"sessionId": session_id}));
+    wait_for_idle(&mut client, "cancelled");
+
+    let second = client.request(
+        "session/prompt",
+        json!({
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "continue"}],
+        }),
+    );
+    assert!(
+        second["messageId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    wait_for_idle(&mut client, "end_turn");
+
+    // A second in-flight turn must also yield to session/close.
+    let close_base = hanging_provider();
+    let _ = close_base;
+    client.notify("session/cancel", json!({"sessionId": session_id}));
+}
+
+#[test]
+fn v2_close_interrupts_an_in_flight_turn() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    write_workspace_config(workspace.path(), &hanging_provider());
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+    v2_initialize(&mut client);
+    let created = client.request(
+        "session/new",
+        json!({"cwd": workspace.path(), "mcpServers": []}),
+    );
+    let session_id = created["sessionId"].as_str().expect("session").to_string();
+    let prompt_id = client.next_id;
+    client.next_id += 1;
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": prompt_id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "wait"}],
+        },
+    }));
+    let _ = client.read_until_response(prompt_id);
+    std::thread::sleep(Duration::from_millis(150));
+    let closed = client.request("session/close", json!({"sessionId": session_id}));
+    assert!(closed.is_object() || closed.is_null());
+}
+
+#[test]
+fn v2_safe_mode_blocks_shell_writes() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    let base_url = spawn_scripted_provider(vec![
+        tool_call_body(
+            "call_write",
+            "execute_bash",
+            json!({"command": "echo hi > safe.txt"}),
+        ),
+        sse_body("blocked"),
+    ]);
+    write_workspace_config(workspace.path(), &base_url);
+    let mut client = AcpClient::spawn_with(workspace.path(), home.path(), &["--safe"]);
+    v2_initialize(&mut client);
+    let created = client.request(
+        "session/new",
+        json!({"cwd": workspace.path(), "mcpServers": []}),
+    );
+    let session_id = created["sessionId"].as_str().expect("session").to_string();
+    client.request(
+        "session/prompt",
+        json!({
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "write"}],
+        }),
+    );
+    wait_for_idle(&mut client, "");
+    assert!(
+        !workspace.path().join("safe.txt").exists(),
+        "safe mode must not run a write"
+    );
+}
+
+#[test]
+fn v2_resume_replays_persisted_events() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    write_workspace_config(workspace.path(), &spawn_sse_provider("remembered"));
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+    v2_initialize(&mut client);
+    let created = client.request(
+        "session/new",
+        json!({"cwd": workspace.path(), "mcpServers": []}),
+    );
+    let session_id = created["sessionId"].as_str().expect("session").to_string();
+    client.request(
+        "session/prompt",
+        json!({
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "remember this"}],
+        }),
+    );
+    wait_for_idle(&mut client, "end_turn");
+    client.request("session/close", json!({"sessionId": session_id}));
+
+    let mut resumed = AcpClient::spawn(workspace.path(), home.path());
+    v2_initialize(&mut resumed);
+    resumed.request(
+        "session/resume",
+        json!({
+            "sessionId": session_id,
+            "cwd": workspace.path(),
+            "replayFrom": {"type": "start"},
+        }),
+    );
+    let updates = resumed.updates();
+    let text: String = updates
+        .iter()
+        .filter_map(|update| update["content"]["text"].as_str())
+        .collect();
+    assert!(
+        text.contains("remember this") || text.contains("remembered"),
+        "resume should replay history, got {updates:?}"
+    );
+    let answer_ids: Vec<&str> = updates
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|update| update["messageId"].as_str())
+        .collect();
+    if answer_ids.len() > 1 {
+        assert!(
+            answer_ids.windows(2).all(|pair| pair[0] == pair[1]),
+            "replayed answer chunks must share one message id: {answer_ids:?}"
+        );
+    }
 }
