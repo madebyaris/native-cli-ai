@@ -219,6 +219,7 @@ struct WindowScan {
     saw_bytes: bool,
     pending_discarded_line: bool,
     carry_truncated: bool,
+    carry_chars: usize,
 }
 
 impl WindowScan {
@@ -237,6 +238,7 @@ impl WindowScan {
             saw_bytes: false,
             pending_discarded_line: false,
             carry_truncated: false,
+            carry_chars: 0,
         }
     }
 
@@ -252,9 +254,11 @@ impl WindowScan {
             if self.keep_upcoming_line() {
                 self.push_carry(piece);
                 let line = std::mem::take(&mut self.carry);
+                self.carry_chars = 0;
                 self.push_line(&line);
             } else {
                 self.carry.clear();
+                self.carry_chars = 0;
                 self.pending_discarded_line = false;
                 self.total += 1;
             }
@@ -265,6 +269,7 @@ impl WindowScan {
             } else {
                 // Count the unfinished line later, but do not retain discarded bytes.
                 self.carry.clear();
+                self.carry_chars = 0;
                 self.pending_discarded_line = true;
             }
         }
@@ -278,20 +283,24 @@ impl WindowScan {
     fn push_carry(&mut self, rest: &str) {
         // A single line with no newline must not grow without bound. Keep enough
         // characters for the output cap, then drop the rest of that line.
+        if self.carry_truncated {
+            return;
+        }
         let cap = MAX_TOOL_OUTPUT_CHARS.saturating_mul(4);
-        let kept = self.carry.chars().count();
-        if kept >= cap {
+        if self.carry_chars >= cap {
             self.carry_truncated = true;
             return;
         }
-        let room = cap - kept;
+        let room = cap - self.carry_chars;
         for (taken, (idx, _)) in rest.char_indices().enumerate() {
             if taken == room {
                 self.carry.push_str(&rest[..idx]);
+                self.carry_chars = cap;
                 self.carry_truncated = true;
                 return;
             }
         }
+        self.carry_chars += rest.chars().count();
         self.carry.push_str(rest);
     }
 
@@ -321,6 +330,7 @@ impl WindowScan {
     fn finish(mut self) -> Result<String, String> {
         if !self.carry.is_empty() {
             let last = std::mem::take(&mut self.carry);
+            self.carry_chars = 0;
             self.push_line(&last);
         } else if self.pending_discarded_line {
             self.total += 1;
