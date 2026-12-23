@@ -49,9 +49,16 @@ use ratatui::{
 };
 use std::io::stdout;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
+
+enum UiWake {
+    Input(Event),
+    State,
+}
 
 #[derive(Debug)]
 pub enum TuiCmd {
@@ -252,6 +259,42 @@ pub fn run_blocking(
     let mut workspace_files = vec!["Indexing workspace…".to_string()];
     let mut workspace_files_indexing = true;
 
+    // Event-driven wakeups: terminal input and state-version changes both
+    // interrupt the wait, so streamed tokens are not held until a poll timeout.
+    let (wake_tx, wake_rx) = mpsc::channel::<UiWake>();
+    let input_stop = Arc::new(AtomicBool::new(false));
+    let input_stop_thread = input_stop.clone();
+    let input_tx = wake_tx.clone();
+    std::thread::spawn(move || {
+        while !input_stop_thread.load(Ordering::Relaxed) {
+            match poll(Duration::from_millis(8)) {
+                Ok(true) => match read() {
+                    Ok(ev) => {
+                        if input_tx.send(UiWake::Input(ev)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    let state_tx = wake_tx.clone();
+    let mut state_version_rx = version_rx.clone();
+    std::thread::spawn(move || {
+        loop {
+            if futures::executor::block_on(state_version_rx.changed()).is_err() {
+                break;
+            }
+            if state_tx.send(UiWake::State).is_err() {
+                break;
+            }
+        }
+    });
+    drop(wake_tx);
+
     if show_run_banner && let Ok(mut g) = state.lock() {
         g.blocks.push(DisplayBlock::System(
             "Interactive run — type a message, Tab cycles agent profile, Ctrl+P opens commands."
@@ -319,6 +362,9 @@ pub fn run_blocking(
             applied_mouse_capture = wanted_mouse_capture;
         }
         let version_changed = version_rx.has_changed().unwrap_or(false);
+        if version_changed {
+            let _ = version_rx.borrow_and_update();
+        }
         {
             let mut g = state.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
             if g.should_exit {
@@ -1784,9 +1830,7 @@ pub fn run_blocking(
             }
         }
 
-        // Adaptive poll: quick ticks (~66ms) while the agent is busy or
-        // streaming so the spinner stays lively; otherwise 250ms to keep
-        // idle CPU <1% per the research doc.
+        // Wait for input, a state update, or the animation/idle deadline.
         let poll_ms = {
             let g = state.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
             if matches!(
@@ -1796,13 +1840,21 @@ pub fn run_blocking(
                     | BusyState::ToolRunning
                     | BusyState::ApprovalPending
             ) {
-                66u64
+                16u64
             } else {
                 250u64
             }
         };
-        if poll(Duration::from_millis(poll_ms))? {
-            let ev = read()?;
+        let wake = match wake_rx.recv_timeout(Duration::from_millis(poll_ms)) {
+            Ok(wake) => wake,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let ev = match wake {
+            UiWake::State => continue,
+            UiWake::Input(ev) => ev,
+        };
+        {
             let mut g = state.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
             // Any user input triggers a redraw on the next tick (typing, mouse,
             // resize, etc). This avoids having to sprinkle `mark_dirty()` through
@@ -3127,6 +3179,7 @@ pub fn run_blocking(
         }
     }
 
+    input_stop.store(true, Ordering::Relaxed);
     restore_terminal();
     let _ = execute!(stdout(), MoveToColumn(0));
     Ok(())

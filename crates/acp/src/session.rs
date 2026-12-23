@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
-const FLUSH_BYTES: usize = 256;
+const FLUSH_BYTES: usize = 1024;
 /// `@file` mentions in an ACP prompt are inlined like the TUI does, but one
 /// huge binary must not become the whole context.
 const MAX_LINKED_FILE_BYTES: u64 = 512 * 1024;
@@ -146,8 +146,10 @@ impl SessionSlot {
             *self.model_catalog.lock().await = saved;
             return;
         }
-        let fetch = nca_runtime::model_limits_api::fetch_provider_model_ids(&config);
-        if let Ok(ids) = tokio::time::timeout(wait, fetch).await
+        // Built-in MiniMax ids are local. Other providers refresh in the
+        // background so session/new does not wait on the network.
+        let ids = nca_runtime::model_limits_api::fetch_provider_model_ids(&config);
+        if let Ok(ids) = tokio::time::timeout(wait.min(Duration::from_millis(15)), ids).await
             && !ids.is_empty()
         {
             *self.model_catalog.lock().await = ids;
@@ -799,12 +801,15 @@ impl PumpState {
         }
         match event {
             AgentEvent::TokensStreamed { delta } => {
+                let first = !self.saw_token;
                 self.text.push_str(&delta);
                 self.saw_token = true;
-                if self.text.len() >= FLUSH_BYTES {
+                if first || self.text.len() >= FLUSH_BYTES {
                     self.flush();
                     self.deadline = None;
-                    self.log.write().await;
+                    if !first {
+                        self.log.write().await;
+                    }
                 } else if self.deadline.is_none() {
                     self.deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
                 }

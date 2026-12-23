@@ -1,6 +1,9 @@
 use nca_common::config::{PermissionMode, nca_product_home, user_home_dir};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
 pub struct Skill {
@@ -31,6 +34,25 @@ pub struct SkillCatalog;
 
 impl SkillCatalog {
     pub fn discover(
+        workspace_root: &Path,
+        skill_directories: &[PathBuf],
+    ) -> Result<Vec<Skill>, String> {
+        let key = skill_cache_key(workspace_root, skill_directories);
+        if let Some(cached) = skill_cache()
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&key).cloned())
+        {
+            return Ok(cached);
+        }
+        let skills = Self::discover_uncached(workspace_root, skill_directories)?;
+        if let Ok(mut guard) = skill_cache().lock() {
+            guard.insert(key, skills.clone());
+        }
+        Ok(skills)
+    }
+
+    fn discover_uncached(
         workspace_root: &Path,
         skill_directories: &[PathBuf],
     ) -> Result<Vec<Skill>, String> {
@@ -130,6 +152,33 @@ impl SkillCatalog {
             available.join(", ")
         ))
     }
+}
+
+fn skill_cache() -> &'static Mutex<HashMap<String, Vec<Skill>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<Skill>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn skill_cache_key(workspace_root: &Path, skill_directories: &[PathBuf]) -> String {
+    let mut key = workspace_root.display().to_string();
+    for dir in skill_directories {
+        key.push('|');
+        key.push_str(&dir.display().to_string());
+        if let Ok(modified) = std::fs::metadata(dir).and_then(|m| m.modified())
+            && let Ok(age) = modified.duration_since(SystemTime::UNIX_EPOCH)
+        {
+            key.push('@');
+            key.push_str(&age.as_secs().to_string());
+        }
+    }
+    if let Ok(modified) =
+        std::fs::metadata(workspace_root.join("AGENTS.md")).and_then(|m| m.modified())
+        && let Ok(age) = modified.duration_since(SystemTime::UNIX_EPOCH)
+    {
+        key.push_str("|agents@");
+        key.push_str(&age.as_secs().to_string());
+    }
+    key
 }
 
 impl Skill {

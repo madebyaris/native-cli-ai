@@ -6,25 +6,87 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use super::mcp_cache::{self, CachedTool};
 use super::mcp_http::McpHttpClient;
 
 pub fn load_mcp_tools(
     workspace_root: &Path,
     servers: &[McpServerConfig],
 ) -> Result<Vec<Box<dyn ToolExecutor>>, String> {
+    let enabled: Vec<McpServerConfig> = servers
+        .iter()
+        .filter(|server| server.enabled)
+        .cloned()
+        .collect();
     let mut tools: Vec<Box<dyn ToolExecutor>> = Vec::new();
-    for server in servers.iter().filter(|server| server.enabled) {
-        // One unreachable server should not hide the tools of the others.
-        match discover_server_tools(workspace_root, server) {
-            Ok(server_tools) => {
-                for tool in server_tools {
-                    tools.push(Box::new(tool));
-                }
+    let mut misses = Vec::new();
+
+    for server in &enabled {
+        if let Some(cached) = mcp_cache::load_cached_tools(workspace_root, server) {
+            for tool in cached {
+                tools.push(Box::new(tool_from_cache(workspace_root, server, tool)));
             }
-            Err(error) => tracing::warn!("MCP server `{}` unavailable: {error}", server.name),
+        } else {
+            misses.push(server.clone());
+        }
+    }
+
+    if !misses.is_empty() {
+        let discovered = discover_servers_parallel(workspace_root, &misses);
+        for (server, result) in misses.into_iter().zip(discovered) {
+            match result {
+                Ok(server_tools) => {
+                    let cached: Vec<CachedTool> = server_tools
+                        .iter()
+                        .map(|tool| CachedTool {
+                            name: tool.tool_name.clone(),
+                            description: tool.description.clone(),
+                            parameters: tool.parameters.clone(),
+                        })
+                        .collect();
+                    mcp_cache::store_cached_tools(workspace_root, &server, &cached);
+                    for tool in server_tools {
+                        tools.push(Box::new(tool));
+                    }
+                }
+                Err(error) => tracing::warn!("MCP server `{}` unavailable: {error}", server.name),
+            }
         }
     }
     Ok(tools)
+}
+
+fn tool_from_cache(workspace_root: &Path, server: &McpServerConfig, tool: CachedTool) -> McpTool {
+    McpTool {
+        server: server.clone(),
+        workspace_root: workspace_root.to_path_buf(),
+        tool_name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+    }
+}
+
+fn discover_servers_parallel(
+    workspace_root: &Path,
+    servers: &[McpServerConfig],
+) -> Vec<Result<Vec<McpTool>, String>> {
+    if servers.len() == 1 {
+        return vec![discover_server_tools(workspace_root, &servers[0])];
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = servers
+            .iter()
+            .map(|server| scope.spawn(|| discover_server_tools(workspace_root, server)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("MCP discovery thread panicked".into()))
+            })
+            .collect()
+    })
 }
 
 #[derive(Clone)]
@@ -367,6 +429,46 @@ mod tests {
         assert!(result.output.contains("\"echoed\":\"hello\""));
     }
 
+    #[tokio::test]
+    async fn warm_cache_registers_tools_without_starting_the_server() {
+        let temp = tempdir().expect("tempdir");
+        let server_path = compile_mock_mcp_server(temp.path());
+        let config = McpServerConfig {
+            name: "mock".into(),
+            command: server_path.display().to_string(),
+            args: Vec::new(),
+            env: Default::default(),
+            cwd: None,
+            url: None,
+            headers: Default::default(),
+            bearer_token_env: None,
+            enabled: true,
+        };
+
+        let first = load_mcp_tools(temp.path(), std::slice::from_ref(&config)).expect("cold load");
+        assert_eq!(first.len(), 1);
+        let starts_after_cold = mcp_start_count(temp.path());
+        assert!(
+            starts_after_cold >= 1,
+            "cold discovery should start the server"
+        );
+
+        let second = load_mcp_tools(temp.path(), &[config]).expect("warm cache load");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].definition().name, "mcp__mock__echo");
+        assert_eq!(
+            mcp_start_count(temp.path()),
+            starts_after_cold,
+            "warm cache must not start the MCP server"
+        );
+    }
+
+    fn mcp_start_count(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("mcp_starts.log"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
     fn compile_mock_mcp_server(dir: &Path) -> PathBuf {
         let source_path = dir.join("mock_mcp_server.rs");
         let binary_path = dir.join("mock_mcp_server");
@@ -395,6 +497,13 @@ mod tests {
 use std::io::{self, BufRead, Write};
 
 fn main() {
+    if let Ok(mut stamp) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("mcp_starts.log")
+    {
+        let _ = writeln!(stamp, "start");
+    }
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {

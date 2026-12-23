@@ -40,6 +40,19 @@ impl NcaConfig {
 
     /// Load config for an explicit workspace root.
     pub fn load_for_workspace(workspace_root: &Path) -> Result<Self, ConfigError> {
+        let config = Self::load_for_workspace_readonly(workspace_root)?;
+
+        // Best-effort migrate legacy project/.nca and ~/.nca into the product home.
+        if let Err(err) = migrate_workspace_data_if_needed(workspace_root) {
+            tracing::warn!(error = %err, "workspace data migration skipped");
+        }
+
+        Ok(config)
+    }
+
+    /// Same merge order as [`Self::load_for_workspace`], without creating cache
+    /// directories or copying legacy data. Used by read-only CLI commands.
+    pub fn load_for_workspace_readonly(workspace_root: &Path) -> Result<Self, ConfigError> {
         let mut config = Self::default();
 
         if let Some(path) = global_config_path_for_load()
@@ -56,13 +69,17 @@ impl NcaConfig {
         }
 
         config.apply_env();
-
-        // Best-effort migrate legacy project/.nca and ~/.nca into the product home.
-        if let Err(err) = migrate_workspace_data_if_needed(workspace_root) {
-            tracing::warn!(error = %err, "workspace data migration skipped");
-        }
-
         Ok(config)
+    }
+
+    /// Load config without migrating workspace data.
+    pub fn load_readonly() -> Result<Self, ConfigError> {
+        let workspace_root = env::current_dir().map_err(|source| ConfigError::Io {
+            action: "read current directory",
+            path: PathBuf::from("."),
+            source,
+        })?;
+        Self::load_for_workspace_readonly(&workspace_root)
     }
 
     /// Load only the persisted global config file layered over defaults.
@@ -630,6 +647,35 @@ pub fn resolve_sessions_dir(config: &NcaConfig, workspace_root: &Path) -> PathBu
             .unwrap_or_else(|_| workspace_root.join(".nca").join("sessions"));
     }
     workspace_root.join(configured)
+}
+
+/// Resolve the sessions directory for a read-only command.
+///
+/// Prefer the product-home store. When that directory is missing or empty and
+/// the legacy `<workspace>/.nca/sessions` store still has files, read the
+/// legacy location without migrating.
+pub fn resolve_sessions_dir_for_read(config: &NcaConfig, workspace_root: &Path) -> PathBuf {
+    let primary = resolve_sessions_dir(config, workspace_root);
+    if sessions_dir_has_json(&primary) {
+        return primary;
+    }
+    let legacy = workspace_root.join(".nca").join("sessions");
+    if legacy != primary && sessions_dir_has_json(&legacy) {
+        return legacy;
+    }
+    primary
+}
+
+fn sessions_dir_has_json(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.ends_with(".json"))
+    })
 }
 
 /// Per-workspace REPL command history under the product home.

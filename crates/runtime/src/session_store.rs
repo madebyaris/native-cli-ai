@@ -1,3 +1,4 @@
+use crate::session_index;
 use nca_common::session::{SessionSnapshot, SessionState};
 use std::path::{Path, PathBuf};
 
@@ -18,17 +19,21 @@ impl SessionStore {
     }
 
     pub async fn save(&self, session: &SessionState) -> Result<(), SessionStoreError> {
+        self.save_sync(session)
+    }
+
+    /// Synchronous save used by the store and by read-only CLI helpers' writers.
+    pub fn save_sync(&self, session: &SessionState) -> Result<(), SessionStoreError> {
         let path = self.sessions_dir.join(format!("{}.json", session.meta.id));
         let json = serde_json::to_string(session)
             .map_err(|e| SessionStoreError::Serialize(e.to_string()))?;
 
-        tokio::fs::create_dir_all(&self.sessions_dir)
-            .await
+        std::fs::create_dir_all(&self.sessions_dir)
             .map_err(|e| SessionStoreError::Io(e.to_string()))?;
 
-        tokio::fs::write(&path, json)
-            .await
-            .map_err(|e| SessionStoreError::Io(e.to_string()))?;
+        std::fs::write(&path, json).map_err(|e| SessionStoreError::Io(e.to_string()))?;
+        session_index::upsert_snapshot(&self.sessions_dir, session.snapshot())
+            .map_err(SessionStoreError::Io)?;
 
         Ok(())
     }
@@ -76,33 +81,45 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<SessionSnapshot, SessionStoreError> {
-        self.load(session_id)
-            .await
-            .map(|session| session.snapshot())
+        self.load_snapshot_sync(session_id)
+    }
+
+    /// Load listing metadata without deserializing conversation messages.
+    pub fn load_snapshot_sync(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionSnapshot, SessionStoreError> {
+        let path = self.sessions_dir.join(format!("{session_id}.json"));
+        if !path.exists() {
+            return Err(SessionStoreError::NotFound(session_id.to_string()));
+        }
+        session_index::read_snapshot_file(&path).map_err(|e| {
+            if path.exists() {
+                SessionStoreError::Deserialize(e)
+            } else {
+                SessionStoreError::NotFound(session_id.to_string())
+            }
+        })
     }
 
     pub async fn list(&self) -> Result<Vec<String>, SessionStoreError> {
-        let mut ids = Vec::new();
-        if !self.sessions_dir.exists() {
-            return Ok(ids);
-        }
-        let mut entries = tokio::fs::read_dir(&self.sessions_dir)
-            .await
-            .map_err(|e| SessionStoreError::Io(e.to_string()))?;
+        self.list_sync()
+    }
 
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|e| SessionStoreError::Io(e.to_string()))?
-        {
-            if let Some(name) = entry.file_name().to_str()
-                && let Some(id) = name.strip_suffix(".json")
-            {
-                ids.push(id.to_string());
-            }
-        }
+    pub fn list_sync(&self) -> Result<Vec<String>, SessionStoreError> {
+        session_index::list_session_ids(&self.sessions_dir).map_err(SessionStoreError::Io)
+    }
 
-        Ok(ids)
+    /// Snapshots for listing, using the metadata index when it is valid.
+    pub fn list_snapshots_sync(
+        &self,
+    ) -> Result<(Vec<SessionSnapshot>, Vec<String>), SessionStoreError> {
+        session_index::load_snapshots(&self.sessions_dir).map_err(SessionStoreError::Io)
+    }
+
+    /// Session with the newest `updated_at`, without loading conversations.
+    pub fn latest_session_id_sync(&self) -> Result<Option<String>, SessionStoreError> {
+        session_index::latest_session_id(&self.sessions_dir).map_err(SessionStoreError::Io)
     }
 
     /// Remove the persisted state and event log for one session. Missing files
@@ -121,6 +138,8 @@ impl SessionStore {
                 }
             }
         }
+        session_index::remove_snapshot(&self.sessions_dir, session_id)
+            .map_err(SessionStoreError::Io)?;
         Ok(())
     }
 }

@@ -148,14 +148,17 @@ impl Supervisor {
     /// Create a new supervised session. This sets up the agent loop, IPC server,
     /// event channels, and persists initial session metadata.
     pub async fn create(cfg: SupervisorConfig) -> Result<Self, ProviderError> {
-        Self::create_inner(cfg, true).await
+        Self::create_inner(cfg, true, true).await
     }
 
     /// Shared constructor. `persist_initial` is false when resuming: the loaded
     /// state must not be overwritten by the empty startup state.
+    /// `prepare_prompt` is false on resume so context limits and the system
+    /// prompt are built once after the saved messages are restored.
     async fn create_inner(
         cfg: SupervisorConfig,
         persist_initial: bool,
+        prepare_prompt: bool,
     ) -> Result<Self, ProviderError> {
         let workspace_root = cfg
             .workspace_root
@@ -288,8 +291,15 @@ impl Supervisor {
         agent.set_price_overrides(config.pricing.clone());
         agent.set_provider_kind(config.provider.default);
 
-        let context_manager =
-            Self::make_context_manager(&config, &config.model.default_model).await;
+        let context_manager = if prepare_prompt {
+            Self::make_context_manager(&config, &config.model.default_model).await
+        } else {
+            // Resume rebuilds the manager after the saved model and messages are restored.
+            ContextManager::new(
+                ContextManagerConfig::default(),
+                config.model.default_model.clone(),
+            )
+        };
         // Hard-cap the provider request view at the resolved model window.
         agent.set_request_token_budget(Some(context_manager.config().context_window_target));
 
@@ -329,7 +339,9 @@ impl Supervisor {
             context_manager,
             last_summary_at_tokens: 0,
         };
-        sup.refresh_system_prompt();
+        if prepare_prompt {
+            sup.refresh_system_prompt();
+        }
         if persist_initial {
             sup.save().await.map_err(ProviderError::Other)?;
         }
@@ -398,6 +410,7 @@ impl Supervisor {
                 orchestration_context: None,
                 enable_ipc,
             },
+            false,
             false,
         )
         .await?;

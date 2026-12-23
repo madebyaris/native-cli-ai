@@ -9,6 +9,7 @@ use clap::Parser;
 use clap_complete::aot::generate;
 use nca_common::config::{
     NcaConfig, PermissionMode, ProviderKind, resolve_memory_path, resolve_sessions_dir,
+    resolve_sessions_dir_for_read,
 };
 use nca_common::event::EndReason;
 use nca_common::event::{AgentCommand, EventEnvelope};
@@ -444,6 +445,13 @@ impl CliPermissionMode {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    // Read-only inspection commands skip tracing setup, the multi-thread runtime,
+    // signal handlers, and workspace migration.
+    if let Some(result) = try_readonly_command(&cli) {
+        return finish(result);
+    }
+
     init_tracing(cli.verbose);
 
     // ACP is dispatched before the terminal code paths and never enters them.
@@ -463,6 +471,10 @@ fn main() -> ExitCode {
             }),
     };
 
+    finish(result)
+}
+
+fn finish(result: anyhow::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -470,6 +482,73 @@ fn main() -> ExitCode {
             eprintln!("Error: {safe}");
             classify_exit_code(&error)
         }
+    }
+}
+
+/// Handle local inspection commands without starting Tokio or migrating data.
+fn try_readonly_command(cli: &Cli) -> Option<anyhow::Result<()>> {
+    match &cli.command {
+        Some(Command::Sessions {
+            json,
+            status,
+            since_hours,
+            search,
+            limit,
+        }) => Some((|| {
+            if cli.verbose {
+                init_tracing(true);
+            }
+            let config = load_config_readonly(cli)?;
+            list_sessions_sync(
+                &config,
+                Path::new("."),
+                *json,
+                *status,
+                *since_hours,
+                search.clone(),
+                *limit,
+            )
+        })()),
+        Some(Command::Status { session_id, json }) => Some((|| {
+            if cli.verbose {
+                init_tracing(true);
+            }
+            let config = load_config_readonly(cli)?;
+            show_status_sync(&config, Path::new("."), session_id, *json)
+        })()),
+        Some(Command::Mcp { json }) => Some((|| {
+            if cli.verbose {
+                init_tracing(true);
+            }
+            let config = load_config_readonly(cli)?;
+            list_mcp_servers(&config, *json)
+        })()),
+        Some(Command::Config { json }) => Some((|| {
+            if cli.verbose {
+                init_tracing(true);
+            }
+            let config = load_config_readonly(cli)?;
+            show_config(&config, Path::new("."), *json)
+        })()),
+        Some(Command::Doctor { json }) => Some((|| {
+            if cli.verbose {
+                init_tracing(true);
+            }
+            let config = load_config_readonly(cli)?;
+            show_doctor(&config, Path::new("."), *json)
+        })()),
+        Some(Command::Models {
+            json,
+            provider,
+            grep,
+        }) if provider.is_none() && grep.is_none() => Some((|| {
+            if cli.verbose {
+                init_tracing(true);
+            }
+            let config = load_config_readonly(cli)?;
+            show_models(&config, *json)
+        })()),
+        _ => None,
     }
 }
 
@@ -548,7 +627,14 @@ fn apply_provider_cli_override(config: &mut NcaConfig, raw: &str) -> anyhow::Res
 
 /// The saved config with the global command-line overrides applied.
 fn load_config(cli: &Cli) -> anyhow::Result<NcaConfig> {
-    let mut config = NcaConfig::load()?;
+    apply_cli_overrides(NcaConfig::load()?, cli)
+}
+
+fn load_config_readonly(cli: &Cli) -> anyhow::Result<NcaConfig> {
+    apply_cli_overrides(NcaConfig::load_readonly()?, cli)
+}
+
+fn apply_cli_overrides(mut config: NcaConfig, cli: &Cli) -> anyhow::Result<NcaConfig> {
     if let Some(provider) = &cli.provider {
         apply_provider_cli_override(&mut config, provider)?;
     }
@@ -1232,20 +1318,33 @@ async fn list_sessions(
     search: Option<String>,
     limit: usize,
 ) -> anyhow::Result<()> {
+    list_sessions_sync(
+        config,
+        workspace_root,
+        json,
+        status_filter,
+        since_hours,
+        search,
+        limit,
+    )
+}
+
+fn list_sessions_sync(
+    config: &NcaConfig,
+    workspace_root: &Path,
+    json: bool,
+    status_filter: Option<SessionStatusFilter>,
+    since_hours: Option<u32>,
+    search: Option<String>,
+    limit: usize,
+) -> anyhow::Result<()> {
     use nca_common::session::SessionStatus;
 
-    let store =
-        nca_runtime::session_store::SessionStore::new(resolve_sessions_dir(config, workspace_root));
-    let ids = store.list().await.map_err(anyhow::Error::msg)?;
-    let mut sessions = Vec::new();
-    let mut unreadable = Vec::new();
-
-    for id in ids {
-        match store.load_snapshot(&id).await {
-            Ok(session) => sessions.push(session),
-            Err(_) => unreadable.push(id),
-        }
-    }
+    let store = nca_runtime::session_store::SessionStore::new(resolve_sessions_dir_for_read(
+        config,
+        workspace_root,
+    ));
+    let (mut sessions, mut unreadable) = store.list_snapshots_sync().map_err(anyhow::Error::msg)?;
 
     // Apply status filter
     if let Some(status) = status_filter {
@@ -1307,27 +1406,13 @@ async fn list_sessions(
 }
 
 async fn latest_session_id(config: &NcaConfig, workspace_root: &Path) -> anyhow::Result<String> {
-    let store =
-        nca_runtime::session_store::SessionStore::new(resolve_sessions_dir(config, workspace_root));
-    let ids = store.list().await.map_err(anyhow::Error::msg)?;
-    let mut latest = None;
-
-    for id in ids {
-        let Ok(session) = store.load(&id).await else {
-            continue;
-        };
-
-        let should_replace = latest
-            .as_ref()
-            .map(|(_, updated_at)| session.meta.updated_at > *updated_at)
-            .unwrap_or(true);
-        if should_replace {
-            latest = Some((session.meta.id, session.meta.updated_at));
-        }
-    }
-
-    latest
-        .map(|(id, _)| id)
+    let store = nca_runtime::session_store::SessionStore::new(resolve_sessions_dir_for_read(
+        config,
+        workspace_root,
+    ));
+    store
+        .latest_session_id_sync()
+        .map_err(anyhow::Error::msg)?
         .ok_or_else(|| anyhow::anyhow!("no saved sessions found to resume"))
 }
 
@@ -1446,11 +1531,21 @@ async fn show_status(
     session_id: &str,
     json: bool,
 ) -> anyhow::Result<()> {
-    let store =
-        nca_runtime::session_store::SessionStore::new(resolve_sessions_dir(config, workspace_root));
+    show_status_sync(config, workspace_root, session_id, json)
+}
+
+fn show_status_sync(
+    config: &NcaConfig,
+    workspace_root: &Path,
+    session_id: &str,
+    json: bool,
+) -> anyhow::Result<()> {
+    let store = nca_runtime::session_store::SessionStore::new(resolve_sessions_dir_for_read(
+        config,
+        workspace_root,
+    ));
     let snapshot = store
-        .load_snapshot(session_id)
-        .await
+        .load_snapshot_sync(session_id)
         .map_err(anyhow::Error::msg)?;
     if json {
         print_json(&snapshot, false)?;
