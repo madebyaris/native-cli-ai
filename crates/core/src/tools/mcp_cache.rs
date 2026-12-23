@@ -75,12 +75,27 @@ pub fn store_cached_tools(workspace_root: &Path, server: &McpServerConfig, tools
         },
     );
     if let Ok(json) = serde_json::to_vec(&cache) {
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let tmp = unique_tmp_path(&path);
         if fs::write(&tmp, json).is_ok() {
             let _ = fs::rename(&tmp, &path);
         }
+        let _ = fs::remove_file(&tmp);
     }
     unlock_exclusive(&lock);
+}
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("mcp-tools");
+    path.with_file_name(format!(
+        "{name}.tmp.{}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 fn cache_path(workspace_root: &Path) -> Option<PathBuf> {
@@ -275,5 +290,51 @@ mod tests {
         let mut empty = server();
         empty.url = Some(String::new());
         assert_ne!(fingerprint(&absent), fingerprint(&empty));
+    }
+
+    #[test]
+    fn fingerprint_changes_when_an_env_value_changes() {
+        let mut first = server();
+        first.env.insert("TOKEN".into(), "one".into());
+        let mut second = server();
+        second.env.insert("TOKEN".into(), "two".into());
+        assert_ne!(fingerprint(&first), fingerprint(&second));
+    }
+
+    #[test]
+    fn cache_file_never_stores_raw_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("NCA_HOME");
+        unsafe { std::env::set_var("NCA_HOME", home.path()) };
+
+        let mut config = server();
+        config
+            .env
+            .insert("API_TOKEN".into(), "super-secret-token".into());
+        config.url = Some("https://mcp.example/secret-path".into());
+        config.args = vec!["--header=Authorization: bearer-secret".into()];
+        store_cached_tools(
+            workspace.path(),
+            &config,
+            &[CachedTool {
+                name: "echo".into(),
+                description: Some("echo".into()),
+                parameters: serde_json::json!({}),
+            }],
+        );
+
+        let cache = workspace_cache_dir(workspace.path())
+            .unwrap()
+            .join(CACHE_FILE);
+        let raw = std::fs::read_to_string(&cache).unwrap_or_default();
+        match previous {
+            Some(value) => unsafe { std::env::set_var("NCA_HOME", value) },
+            None => unsafe { std::env::remove_var("NCA_HOME") },
+        }
+        assert!(!raw.contains("super-secret-token"), "{raw}");
+        assert!(!raw.contains("secret-path"), "{raw}");
+        assert!(!raw.contains("bearer-secret"), "{raw}");
+        assert!(raw.contains("fingerprint"), "{raw}");
     }
 }

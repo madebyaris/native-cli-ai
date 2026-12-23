@@ -248,7 +248,7 @@ impl WindowScan {
             let piece = &rest[..=idx];
             rest = &rest[idx + 1..];
             if self.keep_upcoming_line() {
-                self.carry.push_str(piece);
+                self.push_carry(piece);
                 let line = std::mem::take(&mut self.carry);
                 self.push_line(&line);
             } else {
@@ -259,7 +259,7 @@ impl WindowScan {
         }
         if !rest.is_empty() {
             if self.keep_upcoming_line() {
-                self.carry.push_str(rest);
+                self.push_carry(rest);
             } else {
                 // Count the unfinished line later, but do not retain discarded bytes.
                 self.carry.clear();
@@ -271,6 +271,25 @@ impl WindowScan {
     fn keep_upcoming_line(&self) -> bool {
         let next = self.total + 1;
         next >= self.start_line && self.shown < self.max_lines
+    }
+
+    fn push_carry(&mut self, rest: &str) {
+        // A single line with no newline must not grow without bound. Keep enough
+        // to satisfy the output cap, then drop the rest of that line.
+        let cap = MAX_TOOL_OUTPUT_CHARS.saturating_mul(4);
+        if self.carry.len() >= cap {
+            return;
+        }
+        let room = cap - self.carry.len();
+        if rest.len() <= room {
+            self.carry.push_str(rest);
+            return;
+        }
+        let mut end = room;
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.carry.push_str(&rest[..end]);
     }
 
     fn push_line(&mut self, line: &str) {
@@ -510,6 +529,20 @@ mod tests {
                 .output
                 .starts_with("[showing lines 1-1 of 2. Pass start_line to continue.]\nxxx")
         );
+    }
+
+    #[tokio::test]
+    async fn single_line_without_newline_stays_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = "y".repeat(MAX_TOOL_OUTPUT_CHARS * 8);
+        std::fs::write(dir.path().join("one-line.txt"), &content).unwrap();
+
+        let result = read(&dir, serde_json::json!({ "path": "one-line.txt" })).await;
+
+        assert!(result.success, "{result:?}");
+        assert!(result.output.starts_with('y'));
+        assert!(result.output.len() <= MAX_TOOL_OUTPUT_CHARS * 4);
+        assert!(!result.output.contains('\n') || result.output.lines().count() <= 2);
     }
 
     #[tokio::test]

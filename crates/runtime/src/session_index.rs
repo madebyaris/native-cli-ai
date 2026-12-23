@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
-const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION: u32 = 3;
 const INDEX_FILE: &str = "sessions.idx";
 const LATEST_FILE: &str = "latest.idx";
 const LOCK_FILE: &str = "sessions.idx.lock";
@@ -32,7 +32,11 @@ struct SessionIndexFile {
 struct FileStamp {
     id: String,
     modified_ns: u128,
+    changed_ns: u128,
     len: u64,
+    /// Hash of the file prefix. Session metadata sits at the front of the JSON,
+    /// so this catches same-size in-place edits when timestamps do not move.
+    prefix_hash: u64,
 }
 
 /// Snapshot fields read from a session file without building `messages`.
@@ -90,8 +94,10 @@ pub fn load_snapshots(sessions_dir: &Path) -> Result<(Vec<SessionSnapshot>, Vec<
     if !sessions_dir.exists() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let _guard = IndexLock::acquire(sessions_dir)?;
-    load_snapshots_locked(sessions_dir)
+    match IndexLock::acquire(sessions_dir) {
+        Ok(_guard) => load_snapshots_locked(sessions_dir),
+        Err(_) => scan_snapshots(sessions_dir),
+    }
 }
 
 /// Latest session id by `updated_at`, using the index when it is valid.
@@ -99,18 +105,25 @@ pub fn latest_session_id(sessions_dir: &Path) -> Result<Option<String>, String> 
     if !sessions_dir.exists() {
         return Ok(None);
     }
-    let _guard = IndexLock::acquire(sessions_dir)?;
-    let ids = list_session_ids(sessions_dir)?;
-    if let Some(index) = read_index(sessions_dir)
-        && index_is_fresh(sessions_dir, &index, &ids)
-        && let Some(id) = read_latest_pointer(sessions_dir)
-        && newest_id(&index.sessions).as_deref() == Some(id.as_str())
-        && sessions_dir.join(format!("{id}.json")).is_file()
-    {
-        return Ok(Some(id));
+    match IndexLock::acquire(sessions_dir) {
+        Ok(_guard) => {
+            let ids = list_session_ids(sessions_dir)?;
+            if let Some(index) = read_index(sessions_dir)
+                && index_is_fresh(sessions_dir, &index, &ids)
+                && let Some(id) = read_latest_pointer(sessions_dir)
+                && newest_id(&index.sessions).as_deref() == Some(id.as_str())
+                && sessions_dir.join(format!("{id}.json")).is_file()
+            {
+                return Ok(Some(id));
+            }
+            let (snapshots, _) = load_snapshots_locked(sessions_dir)?;
+            Ok(newest_id(&snapshots))
+        }
+        Err(_) => {
+            let (snapshots, _) = scan_snapshots(sessions_dir)?;
+            Ok(newest_id(&snapshots))
+        }
     }
-    let (snapshots, _) = load_snapshots_locked(sessions_dir)?;
-    Ok(newest_id(&snapshots))
 }
 
 /// Record or replace one snapshot after a successful session save.
@@ -177,6 +190,26 @@ fn rebuild_locked(
     sessions_dir: &Path,
     ids: &[String],
 ) -> Result<(Vec<SessionSnapshot>, Vec<String>), String> {
+    let scanned = scan_ids(sessions_dir, ids)?;
+    // A failed index write must not hide the live session files, and must not
+    // leave a half-written index in place of the previous one.
+    if write_index_locked(sessions_dir, &scanned.0, &scanned.1).is_ok()
+        && let Some(id) = newest_id(&scanned.0)
+    {
+        let _ = write_latest_locked(sessions_dir, &id);
+    }
+    Ok(scanned)
+}
+
+fn scan_snapshots(sessions_dir: &Path) -> Result<(Vec<SessionSnapshot>, Vec<String>), String> {
+    let ids = list_session_ids(sessions_dir)?;
+    scan_ids(sessions_dir, &ids)
+}
+
+fn scan_ids(
+    sessions_dir: &Path,
+    ids: &[String],
+) -> Result<(Vec<SessionSnapshot>, Vec<String>), String> {
     let mut snapshots = Vec::with_capacity(ids.len());
     let mut unreadable = Vec::new();
     for id in ids {
@@ -192,10 +225,6 @@ fn rebuild_locked(
             .cmp(&left.updated_at)
             .then_with(|| left.id.cmp(&right.id))
     });
-    write_index_locked(sessions_dir, &snapshots, &unreadable)?;
-    if let Some(id) = newest_id(&snapshots) {
-        write_latest_locked(sessions_dir, &id)?;
-    }
     Ok((snapshots, unreadable))
 }
 
@@ -269,7 +298,8 @@ fn stamps_match(sessions_dir: &Path, stamps: &[FileStamp], ids: &[String]) -> bo
 }
 
 fn file_stamp(sessions_dir: &Path, id: &str) -> Option<FileStamp> {
-    let meta = fs::metadata(sessions_dir.join(format!("{id}.json"))).ok()?;
+    let path = sessions_dir.join(format!("{id}.json"));
+    let meta = fs::metadata(&path).ok()?;
     let modified_ns = meta
         .modified()
         .ok()?
@@ -279,8 +309,41 @@ fn file_stamp(sessions_dir: &Path, id: &str) -> Option<FileStamp> {
     Some(FileStamp {
         id: id.to_string(),
         modified_ns,
+        changed_ns: file_changed_ns(&meta).unwrap_or(modified_ns),
         len: meta.len(),
+        prefix_hash: prefix_hash(&path)?,
     })
+}
+
+fn prefix_hash(path: &Path) -> Option<u64> {
+    use std::io::Read;
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0_u8; 2048];
+    let n = file.read(&mut buf).ok()?;
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in &buf[..n] {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    Some(hash)
+}
+
+fn file_changed_ns(meta: &fs::Metadata) -> Option<u128> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let secs = meta.ctime() as u128;
+        let nanos = meta.ctime_nsec() as u128;
+        Some(secs.saturating_mul(1_000_000_000).saturating_add(nanos))
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|age| age.as_nanos())
+    }
 }
 
 fn newest_id(snapshots: &[SessionSnapshot]) -> Option<String> {
@@ -314,13 +377,31 @@ pub fn list_session_ids(sessions_dir: &Path) -> Result<Vec<String>, String> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    let tmp = unique_tmp_path(path);
     {
         let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
         file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
     }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     Ok(())
+}
+
+fn unique_tmp_path(path: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("index");
+    path.with_file_name(format!(
+        "{name}.tmp.{}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 struct IndexLock {
@@ -329,7 +410,9 @@ struct IndexLock {
 
 impl IndexLock {
     fn acquire(sessions_dir: &Path) -> Result<Self, String> {
-        fs::create_dir_all(sessions_dir).map_err(|e| e.to_string())?;
+        if !sessions_dir.exists() {
+            fs::create_dir_all(sessions_dir).map_err(|e| e.to_string())?;
+        }
         let path = sessions_dir.join(LOCK_FILE);
         let file = open_lock_file(&path)?;
         lock_exclusive(&file)?;
@@ -487,5 +570,69 @@ mod tests {
         fs::remove_file(dir.path().join("b.json")).unwrap();
         remove_snapshot(dir.path(), "b").unwrap();
         assert_eq!(latest_session_id(dir.path()).unwrap().as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn stale_latest_pointer_does_not_resume_an_older_session() {
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path(), "older", 10);
+        write_session(dir.path(), "newer", 20);
+        let _ = load_snapshots(dir.path()).unwrap();
+        fs::write(dir.path().join(LATEST_FILE), "older").unwrap();
+        assert_eq!(
+            latest_session_id(dir.path()).unwrap().as_deref(),
+            Some("newer")
+        );
+    }
+
+    #[test]
+    fn in_place_session_edit_rebuilds_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path(), "chat", 10);
+        let (before, _) = load_snapshots(dir.path()).unwrap();
+        assert_eq!(before[0].session_summary.as_deref(), Some("summary chat"));
+
+        write_session(dir.path(), "chat", 40);
+        let (after, _) = load_snapshots(dir.path()).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].updated_at.timestamp(), 40);
+        assert_eq!(
+            latest_session_id(dir.path()).unwrap().as_deref(),
+            Some("chat")
+        );
+    }
+
+    #[test]
+    fn failed_index_write_does_not_hide_session_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path(), "chat", 10);
+        fs::write(dir.path().join(INDEX_FILE), "{not-an-index").unwrap();
+        let (snapshots, unreadable) = load_snapshots(dir.path()).unwrap();
+        assert!(unreadable.is_empty());
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].id, "chat");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_listing_succeeds_without_writing_the_index() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path(), "chat", 10);
+        let mut perms = fs::metadata(dir.path()).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(dir.path(), perms).unwrap();
+
+        let listed = load_snapshots(dir.path());
+        let latest = latest_session_id(dir.path());
+
+        let mut restore = fs::metadata(dir.path()).unwrap().permissions();
+        restore.set_mode(0o755);
+        fs::set_permissions(dir.path(), restore).unwrap();
+
+        let (snapshots, _) = listed.unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(latest.unwrap().as_deref(), Some("chat"));
+        assert!(!dir.path().join(INDEX_FILE).exists());
     }
 }

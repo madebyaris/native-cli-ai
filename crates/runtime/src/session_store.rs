@@ -19,7 +19,11 @@ impl SessionStore {
     }
 
     pub async fn save(&self, session: &SessionState) -> Result<(), SessionStoreError> {
-        self.save_sync(session)
+        let dir = self.sessions_dir.clone();
+        let session = session.clone();
+        tokio::task::spawn_blocking(move || SessionStore::new(dir).save_sync(&session))
+            .await
+            .map_err(|e| SessionStoreError::Io(e.to_string()))?
     }
 
     /// Synchronous save used by the store and by read-only CLI helpers' writers.
@@ -81,7 +85,11 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<SessionSnapshot, SessionStoreError> {
-        self.load_snapshot_sync(session_id)
+        let dir = self.sessions_dir.clone();
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || SessionStore::new(dir).load_snapshot_sync(&session_id))
+            .await
+            .map_err(|e| SessionStoreError::Io(e.to_string()))?
     }
 
     /// Load listing metadata without deserializing conversation messages.
@@ -103,7 +111,10 @@ impl SessionStore {
     }
 
     pub async fn list(&self) -> Result<Vec<String>, SessionStoreError> {
-        self.list_sync()
+        let dir = self.sessions_dir.clone();
+        tokio::task::spawn_blocking(move || SessionStore::new(dir).list_sync())
+            .await
+            .map_err(|e| SessionStoreError::Io(e.to_string()))?
     }
 
     pub fn list_sync(&self) -> Result<Vec<String>, SessionStoreError> {

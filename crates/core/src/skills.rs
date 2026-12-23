@@ -196,14 +196,25 @@ fn append_stamp(key: &mut String, path: &Path) {
 
 fn append_tree_stamp(key: &mut String, root: &Path) {
     append_stamp(key, root);
+    stamp_tree(key, root, 0);
+}
+
+fn stamp_tree(key: &mut String, root: &Path, depth: usize) {
+    if depth > 8 {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         append_stamp(key, &path);
+        if let Ok(meta) = std::fs::metadata(&path) {
+            key.push('#');
+            key.push_str(&meta.len().to_string());
+        }
         if path.is_dir() {
-            append_stamp(key, &path.join("SKILL.md"));
+            stamp_tree(key, &path, depth + 1);
         }
     }
 }
@@ -1057,5 +1068,57 @@ Component management and styling...
         assert!(error.contains("Unknown skill name(s): not-real"));
         assert!(error.contains("Available skills:"));
         assert!(error.contains("review"));
+    }
+
+    #[test]
+    fn skill_cache_invalidates_when_an_existing_skill_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join(".nca/skills/review");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_file = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_file,
+            "---\nname: Review\ncommand: review\ndescription: first\n---\nOne.\n",
+        )
+        .unwrap();
+
+        let first = SkillCatalog::discover(dir.path(), &[PathBuf::from(".nca/skills")]).unwrap();
+        assert_eq!(first[0].description.as_deref(), Some("first"));
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &skill_file,
+            "---\nname: Review\ncommand: review\ndescription: second\n---\nTwo.\n",
+        )
+        .unwrap();
+
+        let second = SkillCatalog::discover(dir.path(), &[PathBuf::from(".nca/skills")]).unwrap();
+        assert_eq!(second[0].description.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn skill_cache_sees_a_skill_added_under_a_product_root() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("NCA_HOME");
+        unsafe { std::env::set_var("NCA_HOME", home.path()) };
+
+        let first = SkillCatalog::discover(workspace.path(), &[]).unwrap();
+        assert!(first.iter().all(|skill| skill.command != "cached-skill"));
+
+        let skill_dir = home.path().join("skills/cached-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Cached\ncommand: cached-skill\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let second = SkillCatalog::discover(workspace.path(), &[]).unwrap();
+        match previous {
+            Some(value) => unsafe { std::env::set_var("NCA_HOME", value) },
+            None => unsafe { std::env::remove_var("NCA_HOME") },
+        }
+        assert!(second.iter().any(|skill| skill.command == "cached-skill"));
     }
 }

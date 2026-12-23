@@ -2640,6 +2640,35 @@ mod tests {
     }
 
     #[test]
+    fn readonly_custom_history_dir_ignores_legacy_sessions() {
+        let home = tempfile::tempdir().expect("home");
+        let ws = tempfile::tempdir().expect("ws");
+        let _guard = EnvGuard::set(&[("NCA_HOME", Some(home.path().to_str().unwrap()))]);
+        let legacy = ws.path().join(".nca/sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("legacy.json"), "{}").unwrap();
+
+        let mut config = NcaConfig::default();
+        config.session.history_dir = PathBuf::from("custom-sessions");
+        let resolved = resolve_sessions_dir_for_read(&config, ws.path());
+        assert_eq!(resolved, ws.path().join("custom-sessions"));
+    }
+
+    #[test]
+    fn readonly_default_history_dir_falls_back_to_legacy_sessions() {
+        let home = tempfile::tempdir().expect("home");
+        let ws = tempfile::tempdir().expect("ws");
+        let _guard = EnvGuard::set(&[("NCA_HOME", Some(home.path().to_str().unwrap()))]);
+        let legacy = ws.path().join(".nca/sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("legacy.json"), "{}").unwrap();
+
+        let config = NcaConfig::default();
+        let resolved = resolve_sessions_dir_for_read(&config, ws.path());
+        assert_eq!(resolved, legacy);
+    }
+
+    #[test]
     fn recordings_default_to_the_project_data_folder() {
         let home = tempfile::tempdir().expect("home");
         let ws = tempfile::tempdir().expect("ws");
@@ -2696,6 +2725,26 @@ mod tests {
         assert!(resolve_memory_path(&NcaConfig::default(), ws.path()).exists());
         // Legacy left in place
         assert!(legacy.join("s1.json").exists());
+    }
+
+    #[test]
+    fn migrate_runs_for_a_workspace_that_is_not_the_process_cwd() {
+        let home = tempfile::tempdir().expect("home");
+        let ws = tempfile::tempdir().expect("ws");
+        let other = tempfile::tempdir().expect("other");
+        let _guard = EnvGuard::set(&[("NCA_HOME", Some(home.path().to_str().unwrap()))]);
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(other.path()).unwrap();
+
+        let legacy = ws.path().join(".nca/sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("away.json"), "{}").unwrap();
+        let migrated = migrate_workspace_data_if_needed(ws.path());
+        std::env::set_current_dir(previous).unwrap();
+
+        assert!(migrated.expect("migrate"));
+        let dest = resolve_sessions_dir(&NcaConfig::default(), ws.path());
+        assert!(dest.join("away.json").exists());
     }
 
     #[test]

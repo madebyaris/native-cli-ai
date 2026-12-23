@@ -806,13 +806,15 @@ impl PumpState {
                 self.saw_token = true;
                 if first || self.text.len() >= FLUSH_BYTES {
                     self.flush();
+                    // Persist the first token immediately so a crash or stall
+                    // cannot lose it, and keep the 16 ms deadline for later chunks.
+                    if should_persist_streamed_text(first, self.text.len()) {
+                        self.log.write().await;
+                    }
                     if first {
-                        // Keep the first token visible immediately, and still
-                        // persist it if the provider stalls before the next chunk.
                         self.deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
                     } else {
                         self.deadline = None;
-                        self.log.write().await;
                     }
                 } else if self.deadline.is_none() {
                     self.deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
@@ -1030,6 +1032,10 @@ fn spawn_event_pump(
     })
 }
 
+fn should_persist_streamed_text(first: bool, buffered: usize) -> bool {
+    first || buffered >= FLUSH_BYTES
+}
+
 fn flush(
     cx: &ConnectionTo<Client>,
     session_id: &SessionId,
@@ -1240,6 +1246,13 @@ mod tests {
         assert!(
             matches!(&events[2].event, AgentEvent::TokensStreamed { delta } if delta == "again")
         );
+    }
+
+    #[test]
+    fn first_streamed_token_is_written_to_the_event_log_immediately() {
+        assert!(should_persist_streamed_text(true, 1));
+        assert!(!should_persist_streamed_text(false, 8));
+        assert!(should_persist_streamed_text(false, FLUSH_BYTES));
     }
 
     fn sample_question(allow_custom: bool) -> InteractiveQuestionPayload {
