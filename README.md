@@ -6,13 +6,13 @@
 
 <p align="center">
   <strong>Rust-native coding agent. Single binary. Terminal-first.</strong><br />
-  <sub>v0.70.0 — a friendlier TUI, isolated sub-agents that commit their work, and readable terminal output</sub>
+  <sub>v0.71.0 — faster, leaner ACP with zero TUI overhead, lower token usage, and cleaner process cleanup</sub>
 </p>
 
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-0700">What's new</a> ·
+  <a href="#whats-new-in-0710">What's new</a> ·
   <a href="#commands">Commands</a> ·
   <a href="#providers">Providers</a> ·
   <a href="#documentation">Docs</a>
@@ -30,9 +30,32 @@
 - **Many providers:** MiniMax (default), Command Code, OpenAI, Anthropic, OpenRouter, Alibaba DashScope, and custom endpoints
 - **Built-in tools and MCP:** files, search, shell, web, questions, and MCP servers over stdio or HTTP
 - **Skills:** discovered from `AGENTS.md`, project folders, and user folders
-- **Desktop clients:** T3 Code, Zed, Termul, and any ACP v1 client
+- **Desktop clients:** T3 Code, Zed, Termul, and any ACP v1 client — runs on a single-threaded runtime, with the `nca-acp` crate kept free of TUI dependencies
+- **Fast and lean:** `3.5 ms` warm ACP startup on Linux, `11.9 MB` RSS after 20 turns, and compact tool outputs that keep token usage low
 
-## What's new in 0.70.0
+## What's new in 0.71.0
+
+**ACP speed, memory, and architecture**
+
+- **40x faster warm ACP startup on Linux:** `3.5 ms` (`5.5 ms` macOS), down from `143.8 ms`, by dropping unused `mcpr`, sharing one lazily built HTTP client with bundled root certificates, and reading `.git/HEAD` directly.
+- **Half the memory:** `10.8 MB` 1-chat RSS (`8.8 MB` PSS) and `11.9 MB` after 20 turns on Linux (down from `23.6 / 25.1 MB`), using size-optimized release builds (`opt-level = "s"`, fat LTO).
+- **Single-threaded ACP without TUI code paths:** `nca acp` runs on a current-thread runtime with merged deltas and batched event-log writes (cutting 20k-chunk burst CPU by ~9x), enters before any terminal code is reached, and keeps the `nca-acp` crate (and crates below it) test-enforced free of `nca-tui` and terminal dependencies.
+
+**Token efficiency**
+
+- **Compact tool output:** `search_code` returns concise text grouped by file instead of verbose JSON, and shell outputs are trimmed to 8,000 characters (head + tail) with captured output saved to a temporary file pruned after 24 hours.
+- **Fewer wasted turns:** failed shell and validation commands now return their actual output and exit status, and passing checks run through `execute_bash` count as edit verification. On real-model ACP tasks (`deepseek-v4-1-flash-1214`, 8 tasks × 3 repeats × 3 clients = 72 runs), median input tokens dropped **55%** vs `0.70.0` and **22%** vs `fx 0.0.21`.
+
+**Reliability**
+
+- **Connection reuse and bounded catalog cache:** OpenAI-compatible SSE streams drain cleanly after `[DONE]` to keep pooled connections reusable, and `/v1/models` lookups use per-key single-flight locking with expired-entry eviction.
+- **Reasoning output-limit recovery:** when a reasoning model exhausts `max_tokens` before producing visible output or a tool call, `nca` retries up to twice per step (resetting on progress) with progressively firmer guidance, still failing loudly if all retries hit the limit.
+- **Clean process-tree teardown on Windows:** cancelled or timed-out commands use a Windows Job Object (matching Unix process groups) so child processes never leak.
+
+<details>
+<summary>Earlier releases</summary>
+
+### 0.70.0
 
 **TUI**
 
@@ -55,9 +78,6 @@
 - **Token counts:** gateways that repeat usage are counted once, and the TUI shows the current context size next to the session totals.
 - The agent is now told to answer from instructions and memory when they already cover the question, before exploring.
 - Sub-agent worktrees, the branch picker, skill installs, and autoresearch ignore an inherited `GIT_DIR`, so they no longer write to the wrong repository when `nca` runs from a git hook. Shell commands the agent runs still inherit it.
-
-<details>
-<summary>Earlier releases</summary>
 
 ### 0.69.0
 
@@ -285,7 +305,7 @@ Command: nca
 Args:    acp
 ```
 
-Clients get streamed replies, tool cards with file locations, approvals, plans, a model picker, permission modes, session list, load, and delete with history replay, slash commands, compaction updates, and a context-usage meter. Questions appear as a choice list with the recommended option pre-selected. See [Desktop clients](docs/documentation/acp.md).
+Clients get streamed replies, tool cards with file locations, approvals, plans, a model picker, permission modes, session list, load, and delete with history replay, slash commands, compaction updates, and a context-usage meter. Questions appear as a choice list with the recommended option pre-selected. `nca acp` runs on a dedicated current-thread runtime with batched event-log writes before any terminal code is reached, and an integration test keeps the `nca-acp` crate (and the crates below it) free of `nca-tui` and terminal dependencies. See [Desktop clients](docs/documentation/acp.md).
 
 ## Tools
 
@@ -332,7 +352,28 @@ The full list is in [Configuration](docs/documentation/configuration.md).
 
 ## Speed and memory
 
-On one Mac (Darwin 27), nca used about 6 MB of RAM for a short prompt. That compares with 59 MB for Grok CLI and 162 MB for Claude Code. Wall time mostly reflects each provider's model, so RAM and CPU are the fair client-side numbers. Details and method: [CLI speed and footprint](docs/plans/cli-speed-and-footprint.md).
+`nca` is built to stay fast, low-memory, and token-efficient across both CLI and ACP workloads:
+
+### ACP resource benchmarks (local fake model server, median of 5 release runs)
+
+| Measure | `nca 0.70.0` | `nca 0.71.0` | `fx 0.0.21` |
+|---|---|---|---|
+| Linux warm startup (`initialize` + `session/new`) | 143.8 ms | **3.5 ms** | 1.7 ms |
+| Linux RSS, 1 chat / after 20 turns | 23.6 / 25.1 MB | **10.8 / 11.9 MB** (`8.8 MB` PSS) | 7.6 / 13.8 MB |
+| Linux CPU, 20 turns / 20k burst chunks | 0.380 / 0.772 s | **— / 0.087 s** | 0.080 / 0.142 s |
+| macOS warm startup / 1-chat footprint | 10.2 ms / 4.7 MB | **5.5 ms / 3.9 MB** | 4.6 ms / 2.0 MB |
+| macOS CPU, 20 turns / 20k burst chunks | 0.143 / 0.879 s | **0.035 / 0.079 s** | 0.059 / 0.129 s |
+
+### Real-model ACP efficiency (`deepseek-v4-1-flash-1214`, 8 tasks × 3 repeats × 3 clients = 72 runs)
+
+| Sum of task medians | `nca 0.70.0` | `nca 0.71.0` | `fx 0.0.21` |
+|---|---|---|---|
+| Input tokens | 1,409k | **633k** (-55% vs 0.70.0, -22% vs fx) | 812k |
+| LLM requests | 106 | **65** (-39% vs 0.70.0, -41% vs fx) | 110 |
+| Wall time | 1,207 s | **642 s** (-47% vs 0.70.0, -45% vs fx) | 1,161 s |
+| API cost (list price) | Rp 1,182 | **Rp 860** (-27% vs 0.70.0, -38% vs fx) | Rp 1,396 |
+
+On a short one-shot prompt on macOS (Darwin 27), `nca` also used ~6 MB of RAM compared with 59 MB for Grok CLI and 162 MB for Claude Code. Full methodology and per-task tables: [ACP performance](docs/plans/acp-performance.md) and [CLI speed and footprint](docs/plans/cli-speed-and-footprint.md).
 
 ## Crate layout
 
@@ -366,7 +407,7 @@ Full user documentation lives in [`docs/documentation/`](docs/documentation/inde
 | [Advanced](docs/documentation/advanced.md) | Sub-agents, MCP servers, hooks, and IPC |
 | [Desktop clients (ACP)](docs/documentation/acp.md) | Running nca from T3 Code, Zed, and other clients |
 
-Design docs: [Architecture](docs/architecture.md) · [Product requirements](docs/prd.md) · [Tech stack](docs/tech-stack.md) · [Context management](docs/context-management.md) · [Orchestration](docs/orchestration.md)
+Design docs: [Architecture](docs/architecture.md) · [Product requirements](docs/prd.md) · [Tech stack](docs/tech-stack.md) · [Context management](docs/context-management.md) · [Orchestration](docs/orchestration.md) · [ACP performance](docs/plans/acp-performance.md)
 
 ## Funding
 
