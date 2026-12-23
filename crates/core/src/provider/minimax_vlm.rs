@@ -12,7 +12,7 @@ use nca_common::message::{ContentPart, Message, MessageContent, Role};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
-use super::ProviderError;
+use super::{ProviderError, SendRequest};
 
 /// Strip `/anthropic` from configured chat base URL to get the API origin for `/v1/coding_plan/*`.
 pub fn minimax_api_origin(base_url: &str) -> String {
@@ -68,7 +68,7 @@ pub async fn coding_plan_vlm(
         .post(&url)
         .headers(headers)
         .json(&body)
-        .send()
+        .send_trusted()
         .await
         .map_err(|e| ProviderError::RequestFailed(format!("coding_plan/vlm request: {e}")))?;
 

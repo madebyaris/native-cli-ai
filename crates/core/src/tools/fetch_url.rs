@@ -4,20 +4,26 @@ use scraper::{Html, Selector};
 use std::time::Duration;
 
 use super::ToolExecutor;
+use crate::provider::SendRequest;
 
 pub struct FetchUrlTool {
-    client: reqwest::Client,
     config: WebConfig,
 }
 
 impl FetchUrlTool {
     pub fn new(config: WebConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs))
-            .user_agent(config.user_agent.clone())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client, config }
+        Self { config }
+    }
+
+    async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
+        let client = crate::provider::shared_client().map_err(|err| err.to_string())?;
+        client
+            .get(url)
+            .timeout(Duration::from_secs(self.config.timeout_secs))
+            .header(reqwest::header::USER_AGENT, self.config.user_agent.as_str())
+            .send_trusted()
+            .await
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -48,7 +54,7 @@ impl ToolExecutor for FetchUrlTool {
             };
         }
 
-        let response = self.client.get(url).send().await;
+        let response = self.get(url).await;
         let response = match response {
             Ok(response) => response,
             Err(err) => {

@@ -10,10 +10,10 @@ use super::openai_compat::{
     spawn_openai_stream_with_meta,
 };
 use super::param_fallback::{drop_param, select_param_to_drop};
-use super::{ChatOptions, Provider, ProviderError, StreamChunk};
+use super::{ChatOptions, Provider, ProviderClient, ProviderError, SendRequest, StreamChunk};
 
 pub struct AlibabaProvider {
-    client: reqwest::Client,
+    client: ProviderClient,
     config: AlibabaConfig,
     max_tokens: u32,
 }
@@ -38,12 +38,7 @@ impl AlibabaProvider {
             })?,
         );
 
-        let client = super::client_builder()
-            .default_headers(headers)
-            .build()
-            .map_err(|err| {
-                ProviderError::Configuration(format!("failed to build HTTP client: {err}"))
-            })?;
+        let client = ProviderClient::new(headers);
 
         Ok(Self {
             client,
@@ -114,11 +109,10 @@ impl Provider for AlibabaProvider {
 
         let mut dropped = Vec::new();
         loop {
-            let mut req = self.client.post(self.endpoint()).json(&body);
-            for (k, v) in &effective.extra_headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            let response = req.send().await.map_err(map_send_error)?;
+            let req = self
+                .client
+                .post_json(&self.endpoint(), &body, &effective.extra_headers)?;
+            let response = req.send_trusted().await.map_err(map_send_error)?;
 
             let status = response.status();
             if status.is_success() {
@@ -149,7 +143,7 @@ mod tests {
             ..Default::default()
         };
         let provider = AlibabaProvider {
-            client: reqwest::Client::new(),
+            client: ProviderClient::new(HeaderMap::new()),
             config,
             max_tokens: 4096,
         };
@@ -163,7 +157,7 @@ mod tests {
             ..Default::default()
         };
         let provider2 = AlibabaProvider {
-            client: reqwest::Client::new(),
+            client: ProviderClient::new(HeaderMap::new()),
             config: config2,
             max_tokens: 4096,
         };

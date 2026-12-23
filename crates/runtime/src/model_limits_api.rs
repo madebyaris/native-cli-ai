@@ -14,6 +14,7 @@
 
 use crate::model_limits::ModelLimits;
 use nca_common::config::{NcaConfig, ProviderCompatibility, ProviderKind};
+use nca_core::provider::SendRequest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
@@ -283,15 +284,27 @@ fn write_disk_cache(path: &Path, key: &str, limits: &ModelLimits) {
     }
 }
 
-fn http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
-        .user_agent(concat!(
-            "nca/",
-            env!("CARGO_PKG_VERSION"),
-            " (context-window lookup)"
-        ))
-        .build()
+/// The shared HTTP client with the time limit and User-Agent used for model lookups.
+struct LookupClient(reqwest::Client);
+
+impl LookupClient {
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        self.0
+            .get(url)
+            .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!(
+                    "nca/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (context-window lookup)"
+                ),
+            )
+    }
+}
+
+fn http_client() -> Result<LookupClient, nca_core::provider::ProviderError> {
+    nca_core::provider::shared_client().map(LookupClient)
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,7 +319,7 @@ struct OpenRouterModel {
 }
 
 async fn fetch_openrouter_context(
-    client: &reqwest::Client,
+    client: &LookupClient,
     url: &str,
     model: &str,
     api_key: Option<&str>,
@@ -329,7 +342,7 @@ async fn fetch_openrouter_context(
     if let Some(k) = api_key.filter(|s| !s.is_empty()) {
         req = req.bearer_auth(k);
     }
-    let resp = req.send().await.ok()?;
+    let resp = req.send_trusted().await.ok()?;
     if !resp.status().is_success() {
         tracing::debug!(status = %resp.status(), url = %url, "openrouter models request failed");
         return None;
@@ -381,7 +394,7 @@ struct AnthropicModel {
 }
 
 async fn fetch_anthropic_context(
-    client: &reqwest::Client,
+    client: &LookupClient,
     base: &str,
     api_key: &str,
     model: &str,
@@ -415,7 +428,7 @@ async fn fetch_anthropic_context(
             .get(&url)
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
-            .send()
+            .send_trusted()
             .await
             .ok()?;
 
@@ -485,7 +498,7 @@ fn openai_context_from_catalog(value: &serde_json::Value, model: &str) -> Option
 }
 
 async fn fetch_openai_context(
-    client: &reqwest::Client,
+    client: &LookupClient,
     base: &str,
     api_key: &str,
     model: &str,
@@ -504,7 +517,12 @@ async fn fetch_openai_context(
     }
 
     let url = format!("{base}/v1/models");
-    let resp = client.get(&url).bearer_auth(api_key).send().await.ok()?;
+    let resp = client
+        .get(&url)
+        .bearer_auth(api_key)
+        .send_trusted()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         tracing::debug!(status = %resp.status(), url = %url, "openai models request failed");
         return None;
@@ -690,7 +708,7 @@ pub async fn fetch_provider_models_detailed(
         .collect()
 }
 
-async fn fetch_commandcode_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_commandcode_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let url =
         nca_core::provider::commandcode::models_endpoint(&config.provider.commandcode.base_url);
     let mut req = client.get(&url);
@@ -699,7 +717,7 @@ async fn fetch_commandcode_model_ids(client: &reqwest::Client, config: &NcaConfi
     {
         req = req.bearer_auth(key);
     }
-    let resp = match req.send().await {
+    let resp = match req.send_trusted().await {
         Ok(r) if r.status().is_success() => r,
         _ => return Vec::new(),
     };
@@ -719,7 +737,7 @@ async fn fetch_commandcode_model_ids(client: &reqwest::Client, config: &NcaConfi
     ids
 }
 
-async fn fetch_custom_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_custom_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let key = match config.provider.custom.resolve_api_key() {
         Some(k) => k,
         None => return Vec::new(),
@@ -743,7 +761,7 @@ async fn fetch_custom_model_ids(client: &reqwest::Client, config: &NcaConfig) ->
     }
 }
 
-async fn fetch_alibaba_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_alibaba_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let fallback = vec![
         "qwen2.5-coder-32b-instruct".into(),
         "qwen2.5-coder-14b-instruct".into(),
@@ -764,7 +782,7 @@ async fn fetch_alibaba_model_ids(client: &reqwest::Client, config: &NcaConfig) -
     if models.is_empty() { fallback } else { models }
 }
 
-async fn fetch_openrouter_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_openrouter_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let base = config.provider.openrouter.base_url.trim_end_matches('/');
     let url = format!("{base}/v1/models");
     let key = config.provider.openrouter.resolve_api_key();
@@ -787,7 +805,7 @@ async fn fetch_openrouter_model_ids(client: &reqwest::Client, config: &NcaConfig
     if let Some(k) = key.as_deref().filter(|s| !s.is_empty()) {
         req = req.bearer_auth(k);
     }
-    let resp = match req.send().await {
+    let resp = match req.send_trusted().await {
         Ok(r) if r.status().is_success() => r,
         _ => return Vec::new(),
     };
@@ -810,7 +828,7 @@ async fn fetch_openrouter_model_ids(client: &reqwest::Client, config: &NcaConfig
     ids
 }
 
-async fn fetch_anthropic_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_anthropic_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let key = match config.provider.anthropic.resolve_api_key() {
         Some(k) => k,
         None => return Vec::new(),
@@ -844,7 +862,7 @@ async fn fetch_anthropic_model_ids(client: &reqwest::Client, config: &NcaConfig)
             .get(&url)
             .header("x-api-key", &key)
             .header("anthropic-version", "2023-06-01")
-            .send()
+            .send_trusted()
             .await
         {
             Ok(r) if r.status().is_success() => r,
@@ -914,7 +932,7 @@ fn chat_model_ids(catalog: &serde_json::Value) -> Vec<String> {
     ids
 }
 
-async fn fetch_openai_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_openai_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let key = match config.provider.openai.resolve_api_key() {
         Some(k) => k,
         None => return Vec::new(),
@@ -934,7 +952,7 @@ async fn fetch_openai_model_ids(client: &reqwest::Client, config: &NcaConfig) ->
     }
 
     let url = format!("{base}/v1/models");
-    let resp = match client.get(&url).bearer_auth(&key).send().await {
+    let resp = match client.get(&url).bearer_auth(&key).send_trusted().await {
         Ok(r) if r.status().is_success() => r,
         _ => return Vec::new(),
     };

@@ -10,10 +10,10 @@ use super::anthropic_compat::{
 };
 use super::openai_compat::map_send_error;
 use super::param_fallback::{drop_param, select_param_to_drop};
-use super::{ChatOptions, Provider, ProviderError, StreamChunk};
+use super::{ChatOptions, Provider, ProviderClient, ProviderError, SendRequest, StreamChunk};
 
 pub struct AnthropicProvider {
-    client: reqwest::Client,
+    client: ProviderClient,
     config: AnthropicConfig,
     max_tokens: u32,
 }
@@ -39,12 +39,7 @@ impl AnthropicProvider {
         );
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
 
-        let client = super::client_builder()
-            .default_headers(headers)
-            .build()
-            .map_err(|err| {
-                ProviderError::Configuration(format!("failed to build HTTP client: {err}"))
-            })?;
+        let client = ProviderClient::new(headers);
 
         Ok(Self {
             client,
@@ -110,11 +105,10 @@ impl Provider for AnthropicProvider {
 
         let mut dropped = Vec::new();
         loop {
-            let mut req = self.client.post(self.endpoint()).json(&body);
-            for (k, v) in &effective.extra_headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            let response = req.send().await.map_err(map_send_error)?;
+            let req = self
+                .client
+                .post_json(&self.endpoint(), &body, &effective.extra_headers)?;
+            let response = req.send_trusted().await.map_err(map_send_error)?;
 
             let status = response.status();
             if status.is_success() {

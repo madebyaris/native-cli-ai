@@ -26,7 +26,7 @@ use super::openai_compat::{
 };
 use super::param_fallback::{drop_param, select_param_to_drop};
 use super::plan_cache::{PlanBlockedCache, detect_model_not_in_plan};
-use super::{ChatOptions, Provider, ProviderError, StreamChunk};
+use super::{ChatOptions, Provider, ProviderClient, ProviderError, SendRequest, StreamChunk};
 
 /// Default `max_tokens` floor for reasoning-heavy models like `Qwen/Qwen4-Max`.
 pub const REASONING_DEFAULT_MAX_TOKENS: u32 = 12_000;
@@ -82,7 +82,7 @@ pub fn models_endpoint(base_url: &str) -> String {
 }
 
 pub struct CommandCodeProvider {
-    client: reqwest::Client,
+    client: ProviderClient,
     config: CommandCodeConfig,
     /// Kept in memory only for request headers and error redaction; never serialized or logged.
     api_key: String,
@@ -145,12 +145,7 @@ impl CommandCodeProvider {
             headers.insert(header_name, header_val);
         }
 
-        let client = super::client_builder()
-            .default_headers(headers)
-            .build()
-            .map_err(|err| {
-                ProviderError::Configuration(format!("failed to build HTTP client: {err}"))
-            })?;
+        let client = ProviderClient::new(headers);
 
         Ok(Self {
             client,
@@ -228,18 +223,15 @@ impl CommandCodeProvider {
         let mut dropped_params = Vec::new();
 
         loop {
-            let mut req = self.client.post(url).json(&body);
+            let mut req = self.client.post_json(url, &body, extra_headers)?;
             if is_anthropic {
                 req = req
                     .header("x-api-key", &self.api_key)
                     .header("anthropic-version", "2023-06-01");
             }
-            for (k, v) in extra_headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
 
             let response = req
-                .send()
+                .send_trusted()
                 .await
                 .map_err(|err| self.redact_error(map_send_error(err)))?;
             let status = response.status();
