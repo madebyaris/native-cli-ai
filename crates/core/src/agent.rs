@@ -19,6 +19,7 @@ use crate::cost::{CostTracker, TokenUsage, price_for_provider};
 use crate::hooks::{HookEventKind, HookRunner};
 use crate::provider::{Provider, ProviderError, StreamChunk};
 use crate::tools::ToolRegistry;
+use crate::tools::run_validation::runs_validation;
 
 /// Attempts per model request: the first try plus three retries.
 const MAX_PROVIDER_ATTEMPTS: u32 = 4;
@@ -40,10 +41,10 @@ const EDIT_TOOLS: &[&str] = &[
     "move_path",
     "copy_path",
 ];
-const VALIDATION_TOOL: &str = "run_validation";
 const MAX_RAW_ARGUMENTS_IN_ERROR: usize = 500;
 const LENGTH_LIMIT_MESSAGE: &str = "Model stopped at its output token limit before producing a visible answer. Reasoning models can spend the whole budget on hidden reasoning; raise `model.max_tokens` in config or choose a non-reasoning model.";
 const EMPTY_RESPONSE_NUDGE: &str = "Your last reply was empty. Continue the task: call a tool if you still need information or an action, otherwise give the final answer now.";
+const LENGTH_LIMIT_NUDGE: &str = "Your last reply reached the output token limit before any visible text or tool call, and its reasoning was lost. Do not plan the whole task again. Take one small step now: make a single tool call, or write one part of the answer. Write large files in parts.";
 const VERIFICATION_NUDGE: &str = "You changed files in this turn but have not run a validation check since. Run the most relevant check with run_validation, such as the build or test command, then give the final answer. If no check can run here, say exactly why.";
 
 fn is_interactive_tool(name: &str) -> bool {
@@ -318,6 +319,7 @@ impl AgentLoop {
 
         let mut turn = 0_u32;
         let mut empty_retries = 0_u32;
+        let mut length_nudged = false;
         let mut attachments_cleaned = attachments.is_empty();
         // Consecutive failures of the same tool — stops infinite retry loops.
         let mut consecutive_tool_failures: u32 = 0;
@@ -380,8 +382,19 @@ impl AgentLoop {
             }
 
             if model_turn.has_no_visible_output() {
-                // A length cutoff will repeat on an identical request, so fail now.
                 if model_turn.finish_reason.as_deref() == Some("length") {
+                    // The same request would be cut again, so ask once for a smaller step.
+                    if !length_nudged {
+                        length_nudged = true;
+                        self.emit(AgentEvent::Checkpoint {
+                            phase: "provider_retry".into(),
+                            detail: "Output token limit reached before a visible answer; asking for a smaller step".into(),
+                            turn,
+                        })
+                        .await;
+                        pending_nudge = Some(harness_note(LENGTH_LIMIT_NUDGE));
+                        continue;
+                    }
                     self.emit(AgentEvent::Error {
                         message: LENGTH_LIMIT_MESSAGE.into(),
                     })
@@ -509,9 +522,16 @@ impl AgentLoop {
             });
             let validated_now = final_results.iter().any(|result| {
                 result.success
-                    && call_names
-                        .get(&result.call_id)
-                        .is_some_and(|name| name == VALIDATION_TOOL)
+                    && model_turn.tool_calls.iter().any(|call| {
+                        call.id == result.call_id
+                            && match call.name.as_str() {
+                                "run_validation" => true,
+                                "execute_bash" => {
+                                    runs_validation(call.input["command"].as_str().unwrap_or(""))
+                                }
+                                _ => false,
+                            }
+                    })
             });
             if edited_now {
                 edited_since_validation = true;
@@ -1583,24 +1603,37 @@ mod loop_tests {
         assert_eq!(requests.lock().expect("requests").len(), 1);
     }
 
+    fn cut_off_reply() -> Result<Vec<StreamChunk>, ProviderError> {
+        Ok(vec![
+            StreamChunk::Finish {
+                reason: "length".into(),
+            },
+            StreamChunk::Done,
+        ])
+    }
+
     #[tokio::test]
-    async fn length_cutoff_without_visible_output_fails_once() {
-        let (mut agent, requests) = agent_with(
-            vec![Ok(vec![
-                StreamChunk::Finish {
-                    reason: "length".into(),
-                },
-                StreamChunk::Done,
-            ])],
-            8,
-            vec![],
-        );
+    async fn length_cutoff_without_visible_output_asks_once_for_a_smaller_step() {
+        let (mut agent, requests) = agent_with(vec![cut_off_reply(), finished("done")], 8, vec![]);
+        let answer = agent
+            .run_turn("hello", Path::new("."), &[])
+            .await
+            .expect("turn");
+        assert_eq!(answer, "done");
+        let recorded = requests.lock().expect("requests");
+        assert_eq!(recorded.len(), 2);
+        assert!(has_harness_note(&recorded[1].messages, "one small step"));
+    }
+
+    #[tokio::test]
+    async fn repeated_length_cutoff_without_visible_output_fails() {
+        let (mut agent, requests) = agent_with(vec![cut_off_reply(), cut_off_reply()], 8, vec![]);
         let err = agent
             .run_turn("hello", Path::new("."), &[])
             .await
-            .expect_err("length cutoff must fail");
+            .expect_err("a second length cutoff must fail");
         assert!(err.to_string().contains("output token limit"), "{err}");
-        assert_eq!(requests.lock().expect("requests").len(), 1);
+        assert_eq!(requests.lock().expect("requests").len(), 2);
     }
 
     #[tokio::test]
@@ -1753,6 +1786,53 @@ mod loop_tests {
         let recorded = requests.lock().expect("requests");
         assert_eq!(recorded.len(), 3);
         assert!(has_harness_note(&recorded[2].messages, "run_validation"));
+    }
+
+    #[tokio::test]
+    async fn a_check_run_through_the_shell_needs_no_verification_nudge() {
+        let (mut agent, requests) = agent_with(
+            vec![
+                Ok(vec![
+                    call("e1", "edit_file", json!({ "path": "a.txt" })),
+                    StreamChunk::Done,
+                ]),
+                Ok(vec![
+                    call(
+                        "b1",
+                        "execute_bash",
+                        json!({ "command": "cd app && npm test 2>&1 | tail -20" }),
+                    ),
+                    StreamChunk::Done,
+                ]),
+                finished("final answer"),
+            ],
+            8,
+            vec![
+                Box::new(FakeTool { name: "edit_file" }),
+                Box::new(FakeTool {
+                    name: "execute_bash",
+                }),
+            ],
+        );
+        let answer = agent
+            .run_turn("edit a", Path::new("."), &[])
+            .await
+            .expect("turn");
+        assert_eq!(answer, "final answer");
+        assert_eq!(requests.lock().expect("requests").len(), 3);
+    }
+
+    #[test]
+    fn a_failed_tool_shows_the_model_its_error_and_output() {
+        let result = ToolResult {
+            call_id: "c".into(),
+            success: false,
+            output: "error[E0308]: mismatched types".into(),
+            error: Some("exit status 101".into()),
+        };
+        let text = format_tool_result(&result);
+        assert!(text.contains("exit status 101"), "{text}");
+        assert!(text.contains("mismatched types"), "{text}");
     }
 
     #[tokio::test]
