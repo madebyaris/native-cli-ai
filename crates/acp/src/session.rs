@@ -1197,6 +1197,42 @@ mod tests {
     use agent_client_protocol::schema::v1::ElicitationPropertySchema;
     use nca_common::event::QuestionOption;
 
+    #[tokio::test]
+    async fn event_log_joins_streamed_text_and_keeps_the_order() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("log.jsonl");
+        let mut log = EventLog {
+            file: Some(tokio::fs::File::create(&path).await.expect("create")),
+            event_id: 0,
+            text: String::new(),
+            lines: String::new(),
+        };
+        let token = |delta: &str| AgentEvent::TokensStreamed {
+            delta: delta.into(),
+        };
+        log.push(&token("hel"));
+        log.push(&token("lo"));
+        log.push(&AgentEvent::Error {
+            message: "stop".into(),
+        });
+        log.push(&token("again"));
+        log.sync().await;
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        let events: Vec<EventEnvelope> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one envelope per line"))
+            .collect();
+        assert_eq!(events.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(
+            matches!(&events[0].event, AgentEvent::TokensStreamed { delta } if delta == "hello")
+        );
+        assert!(matches!(&events[1].event, AgentEvent::Error { .. }));
+        assert!(
+            matches!(&events[2].event, AgentEvent::TokensStreamed { delta } if delta == "again")
+        );
+    }
+
     fn sample_question(allow_custom: bool) -> InteractiveQuestionPayload {
         InteractiveQuestionPayload {
             question_id: "q-1".into(),

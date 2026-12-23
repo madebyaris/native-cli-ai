@@ -713,6 +713,65 @@ fn permission_requests_are_answered_and_the_tool_runs() {
     assert_eq!(content, "hi");
 }
 
+/// Cancelling a turn must stop the command it started, including the command's own children.
+#[cfg(unix)]
+#[test]
+fn cancel_stops_a_running_shell_command() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    let base_url = spawn_scripted_provider(vec![
+        tool_call_body(
+            "call_1",
+            "execute_bash",
+            json!({"command": "(sleep 2; touch survived.txt) & touch started.txt; wait"}),
+        ),
+        sse_body("second turn"),
+    ]);
+    write_workspace_config_with(
+        workspace.path(),
+        &base_url,
+        "[permissions]\nmode = \"bypass-permissions\"\n",
+    );
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+
+    client.initialize();
+    let session_id = client.new_session(workspace.path());
+    let id = client.next_id;
+    client.next_id += 1;
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "run something slow"}],
+        },
+    }));
+    let started = workspace.path().join("started.txt");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the command never started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    client.notify("session/cancel", json!({"sessionId": session_id}));
+    let result = client.read_until_response(id);
+    assert_eq!(result["stopReason"], "cancelled");
+
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert!(
+        !workspace.path().join("survived.txt").exists(),
+        "the command kept running after the cancel"
+    );
+
+    // The interrupted tool call must not leave a history the next request cannot use.
+    let result = client.prompt(&session_id, "go on");
+    assert_eq!(result["stopReason"], "end_turn");
+}
+
 #[test]
 fn reject_for_this_session_is_not_asked_again() {
     let workspace = TempDir::new().expect("workspace");
