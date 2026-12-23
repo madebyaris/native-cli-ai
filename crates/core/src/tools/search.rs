@@ -13,6 +13,8 @@ const DEFAULT_MAX_RESULTS: usize = 100;
 const MAX_COUNTED_MATCHES: usize = 10_000;
 /// Longest line shown, in characters. Minified files put a whole program on one line.
 const MAX_LINE_CHARS: usize = 300;
+/// Longest ripgrep error shown, in characters.
+const MAX_ERROR_CHARS: usize = 1_000;
 /// Characters shown before the match when a long line is cut.
 const LINE_LEAD_CHARS: usize = 80;
 
@@ -87,6 +89,8 @@ fn clip_line(line: &str, at: usize) -> String {
 struct Report {
     max_results: usize,
     context: bool,
+    context_after: u64,
+    last_match: Option<u64>,
     text: String,
     path: String,
     path_shown: bool,
@@ -96,10 +100,12 @@ struct Report {
 }
 
 impl Report {
-    fn new(max_results: usize, context: bool) -> Self {
+    fn new(max_results: usize, context_before: u64, context_after: u64) -> Self {
         Self {
             max_results,
-            context,
+            context: context_before > 0 || context_after > 0,
+            context_after,
+            last_match: None,
             text: String::new(),
             path: String::new(),
             path_shown: false,
@@ -117,9 +123,13 @@ impl Report {
                 self.path = path.strip_prefix("./").unwrap_or(path).to_string();
                 self.path_shown = false;
                 self.last_line = None;
+                self.last_match = None;
             }
-            Some("context") if self.shown < self.max_results => {
+            Some("context") => {
                 let line = data["line_number"].as_u64().unwrap_or(0);
+                if self.shown >= self.max_results && !self.follows_shown_match(line) {
+                    return;
+                }
                 self.start_line(line);
                 let text = clip_line(json_text(&data["lines"]), 0);
                 let _ = writeln!(self.text, "{line}- {text}");
@@ -127,6 +137,12 @@ impl Report {
             Some("match") => self.add_match(data),
             _ => {}
         }
+    }
+
+    /// Whether `line` is trailing context of the last match shown.
+    fn follows_shown_match(&self, line: u64) -> bool {
+        self.last_match
+            .is_some_and(|last| line > last && line - last <= self.context_after)
     }
 
     fn add_match(&mut self, data: &Value) {
@@ -145,6 +161,7 @@ impl Report {
         self.shown += starts.len().min(room);
         let line = data["line_number"].as_u64().unwrap_or(0);
         self.start_line(line);
+        self.last_match = Some(line);
         let columns = starts
             .iter()
             .take(room)
@@ -275,8 +292,8 @@ impl ToolExecutor for SearchCodeTool {
         let fixed_strings = call.input["fixed_strings"].as_bool().unwrap_or(false);
         let case_sensitive = call.input["case_sensitive"].as_bool().unwrap_or(true);
         let word = call.input["word"].as_bool().unwrap_or(false);
-        let context_before = call.input["context_before"].as_u64().unwrap_or(0) as usize;
-        let context_after = call.input["context_after"].as_u64().unwrap_or(0) as usize;
+        let context_before = call.input["context_before"].as_u64().unwrap_or(0);
+        let context_after = call.input["context_after"].as_u64().unwrap_or(0);
         let max_results = call.input["max_results"]
             .as_u64()
             .map_or(DEFAULT_MAX_RESULTS, |max| {
@@ -314,7 +331,7 @@ impl ToolExecutor for SearchCodeTool {
         // `-e` and `--` keep a pattern such as `-> Result` from being read as an option.
         cmd.arg("-e").arg(&pattern).arg("--").arg(&search_root);
 
-        let report = Report::new(max_results, context_before + context_after > 0);
+        let report = Report::new(max_results, context_before, context_after);
         let (output, error) = match run_search(cmd, report).await {
             Ok(output) => (output, None),
             Err(error) => (String::new(), Some(error)),
@@ -365,18 +382,22 @@ async fn run_search(
         .await
         .map_err(|err| format!("Failed to run ripgrep: {err}"))?;
     let exit_code = status.code().unwrap_or(-1);
-    // ripgrep also exits with 2 when it searched most files but could not read some.
-    if !matches!(exit_code, 0 | 1) && report.total == 0 {
-        let errors = errors.await.unwrap_or_default();
-        let errors = String::from_utf8_lossy(&errors);
-        let detail = errors.trim();
-        return Err(if detail.is_empty() {
-            format!("ripgrep failed with exit code {exit_code}")
-        } else {
-            format!("ripgrep failed with exit code {exit_code}: {detail}")
-        });
+    if matches!(exit_code, 0 | 1) {
+        return Ok(report.finish(false));
     }
-    Ok(report.finish(false))
+    let errors = errors.await.unwrap_or_default();
+    let errors = String::from_utf8_lossy(&errors);
+    let detail: String = errors.trim().chars().take(MAX_ERROR_CHARS).collect();
+    if report.total == 0 {
+        return Err(format!(
+            "ripgrep failed with exit code {exit_code}: {detail}"
+        ));
+    }
+    // ripgrep also fails when it could read only some of the files. Those matches are still good.
+    Ok(format!(
+        "{}\n\n[incomplete: some paths could not be searched: {detail}]",
+        report.finish(false)
+    ))
 }
 
 #[cfg(test)]
@@ -459,6 +480,44 @@ mod tests {
             result.output,
             "a.txt\n1- one\n2:1: hit\n3- three\n--\n6- six\n7:1: hit"
         );
+    }
+
+    #[tokio::test]
+    async fn the_last_shown_match_keeps_its_trailing_context() {
+        let result = search(
+            &[("a.txt", "hit\nafter one\nafter two\nfour\nhit\nlast\n")],
+            serde_json::json!({ "pattern": "hit", "context_after": 2, "max_results": 1 }),
+        )
+        .await;
+        assert!(
+            result
+                .output
+                .starts_with("a.txt\n1:1: hit\n2- after one\n3- after two\n\n[showing 1 of 2"),
+            "{}",
+            result.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partly_failed_search_says_it_is_incomplete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), "hit\n").expect("write");
+        // A link to itself cannot be opened by any user, unlike a file without read permission.
+        std::os::unix::fs::symlink("loop.txt", dir.path().join("loop.txt")).expect("link");
+        let mut command = tokio::process::Command::new("rg");
+        command
+            .args(["--json", "hit", "a.txt", "loop.txt"])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = run_search(command, Report::new(10, 0, 0))
+            .await
+            .expect("matches are kept");
+        assert!(output.starts_with("a.txt\n1:1: hit"), "{output}");
+        assert!(output.contains("[incomplete"), "{output}");
+        assert!(output.contains("loop.txt"), "{output}");
     }
 
     #[tokio::test]
