@@ -9,9 +9,12 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Bytes kept from the start of each output stream. Output past the head and tail is dropped as
 /// it arrives, so a command that prints without end cannot exhaust memory.
-const HEAD_BYTES: usize = 256 * 1024;
+const HEAD_BYTES: usize = 1024 * 1024;
 /// Bytes kept from the end of each output stream.
-const TAIL_BYTES: usize = 128 * 1024;
+const TAIL_BYTES: usize = 1024 * 1024;
+/// Longest command output, in characters, that reaches the model. It stays in the conversation,
+/// so every later request pays for it again.
+const MAX_MODEL_CHARS: usize = 16_000;
 /// How long to keep reading once the shell has exited. A command it left in the background keeps
 /// the output open, and waiting for it would hold the tool until its timeout.
 const BACKGROUND_GRACE: Duration = Duration::from_millis(250);
@@ -122,9 +125,45 @@ pub async fn run_tool(call_id: &str, command: &str, cwd: &Path, timeout_secs: u6
     ToolResult {
         call_id: call_id.to_string(),
         success: error.is_none(),
-        output,
+        output: shorten(output).await,
         error,
     }
+}
+
+/// Keep both ends of a long output and save all of it to a file, so the model can search what was
+/// cut instead of running a slow build again.
+async fn shorten(output: String) -> String {
+    if output.chars().count() <= MAX_MODEL_CHARS {
+        return output;
+    }
+    let saved = tokio::task::spawn_blocking({
+        let output = output.clone();
+        move || save_output(&output)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok);
+    super::cut_middle(output, MAX_MODEL_CHARS, 50, |omitted| match &saved {
+        Some(path) => format!(
+            "\n[... {omitted} characters omitted. All of it is in {}; search that file with rg or sed in a shell command instead of running this again ...]\n",
+            path.display()
+        ),
+        None => format!(
+            "\n[... {omitted} characters omitted; filter the output with rg, head, or tail ...]\n"
+        ),
+    })
+}
+
+/// Write `output` to a new file in the system's temporary folder, readable by this user only.
+fn save_output(output: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    let mut file = tempfile::Builder::new()
+        .prefix("nca-output-")
+        .suffix(".log")
+        .tempfile()?;
+    file.write_all(output.as_bytes())?;
+    let (_, path) = file.keep().map_err(|err| err.error)?;
+    Ok(path)
 }
 
 #[derive(Default)]
@@ -338,11 +377,29 @@ mod tests {
         let _ = std::process::Command::new("kill").arg(&pid).status();
     }
 
+    #[tokio::test]
+    async fn long_output_keeps_both_ends_and_saves_the_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let command = "seq 1 4000; echo 'error: buried'; seq 4001 9000; exit 1";
+        let result = run_tool("c", command, dir.path(), 20).await;
+        assert!(result.output.chars().count() <= MAX_MODEL_CHARS);
+        assert!(result.output.starts_with("1\n2\n"));
+        assert!(result.output.ends_with("9000\n"));
+        assert!(!result.output.contains("buried"));
+
+        let start = result.output.find("All of it is in ").expect("path note") + 16;
+        let end = start + result.output[start..].find(';').expect("path end");
+        let path = std::path::PathBuf::from(&result.output[start..end]);
+        let full = std::fs::read_to_string(&path).expect("saved output");
+        assert!(full.contains("\nerror: buried\n"));
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn capture_keeps_both_ends_of_long_output() {
         let mut capture = Capture::default();
         capture.push(b"start");
-        for _ in 0..200 {
+        for _ in 0..400 {
             capture.push(&[b'x'; 16 * 1024]);
         }
         capture.push(b"end");

@@ -226,6 +226,17 @@ fn cap_result(mut result: ToolResult) -> ToolResult {
 /// the first 75% and the last 25% of the budget and notes what was cut.
 /// Cuts land on char boundaries.
 pub(crate) fn cap_text(text: String, max: usize) -> String {
+    cut_middle(text, max, 75, |omitted| omission_marker(omitted, max))
+}
+
+/// Bound `text` to `max` characters by cutting its middle. `head_percent` of what is left comes
+/// from the start. `marker` renders the note that replaces the cut part.
+pub(crate) fn cut_middle(
+    text: String,
+    max: usize,
+    head_percent: usize,
+    marker: impl Fn(usize) -> String,
+) -> String {
     // Bytes bound chars, so short text skips the char scan.
     if text.len() <= max {
         return text;
@@ -236,9 +247,8 @@ pub(crate) fn cap_text(text: String, max: usize) -> String {
     }
 
     // Reserve room for the marker, sized for the largest possible omitted count.
-    let marker_len = omission_marker(total, max).chars().count();
-    let keep = max.saturating_sub(marker_len);
-    let head_chars = keep * 3 / 4;
+    let keep = max.saturating_sub(marker(total).chars().count());
+    let head_chars = keep * head_percent / 100;
     let tail_chars = keep - head_chars;
     let omitted = total - head_chars - tail_chars;
 
@@ -255,7 +265,7 @@ pub(crate) fn cap_text(text: String, max: usize) -> String {
             .map_or(0, |(index, _)| index),
     };
 
-    let marker = omission_marker(omitted, max);
+    let marker = marker(omitted);
     let mut capped = String::with_capacity(head_end + marker.len() + (text.len() - tail_start));
     capped.push_str(&text[..head_end]);
     capped.push_str(&marker);

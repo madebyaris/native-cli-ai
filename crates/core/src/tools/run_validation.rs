@@ -104,9 +104,82 @@ fn is_safe_validation_command(command: &str) -> bool {
         .any(|prefix| command.starts_with(prefix))
 }
 
+/// Checks counted when they run through `execute_bash`, besides `ALLOWED_VALIDATION_PREFIXES`.
+/// They are not added to that list because `run_validation` may skip the shell approval prompt.
+const OTHER_CHECK_PREFIXES: &[&str] = &[
+    "npm test",
+    "npm run check",
+    "npm run typecheck",
+    "yarn check",
+    "bun test",
+    "bun run test",
+    "node --test",
+    "deno test",
+    "deno check",
+    "npx tsc",
+    "npx jest",
+    "npx vitest",
+    "npx eslint",
+    "tsc",
+    "go build",
+    "go vet",
+    "make test",
+    "make check",
+    "make build",
+    "mvn test",
+    "gradle test",
+    "./gradlew test",
+    "dotnet test",
+    "swift test",
+    "swift build",
+    "ruff check",
+    "mypy",
+];
+
+/// Whether a shell command line runs a build, test, or lint command in any of its steps.
+pub(crate) fn runs_validation(command: &str) -> bool {
+    command
+        .split(['\n', ';', '&', '|', '(', ')'])
+        .map(|step| {
+            let words = step.split_whitespace().skip_while(|word| {
+                matches!(*word, "time" | "env") || word.split_once('=').is_some_and(is_assignment)
+            });
+            words.collect::<Vec<_>>().join(" ")
+        })
+        .any(|step| {
+            ALLOWED_VALIDATION_PREFIXES
+                .iter()
+                .chain(OTHER_CHECK_PREFIXES)
+                .any(|check| {
+                    step.strip_prefix(check)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ':']))
+                })
+        })
+}
+
+fn is_assignment((name, _): (&str, &str)) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 #[cfg(test)]
 mod allowlist_tests {
     use super::*;
+
+    #[test]
+    fn checks_are_found_in_shell_command_lines() {
+        for command in [
+            "cargo test",
+            "cd app && npm test 2>&1 | tail -20",
+            "CI=1 RUST_LOG=off cargo clippy --workspace",
+            "npm run test:unit",
+            "npm ci; node --test tests/",
+        ] {
+            assert!(runs_validation(command), "{command}");
+        }
+        for command in ["ls", "echo cargo test", "cat tsconfig.json", "tsconfig"] {
+            assert!(!runs_validation(command), "{command}");
+        }
+    }
 
     #[test]
     fn python_test_runners_are_allowed_and_arbitrary_commands_are_not() {

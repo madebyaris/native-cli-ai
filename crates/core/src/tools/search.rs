@@ -1,50 +1,24 @@
-use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use nca_common::tool::{ToolCall, ToolDefinition, ToolResult};
-use serde::Serialize;
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use super::ToolExecutor;
 
-/// Code search tool that shells out to ripgrep and returns structured JSON.
+const DEFAULT_MAX_RESULTS: usize = 100;
+/// Matches counted past the shown ones before the search stops.
+const MAX_COUNTED_MATCHES: usize = 10_000;
+/// Longest line shown, in characters. Minified files put a whole program on one line.
+const MAX_LINE_CHARS: usize = 300;
+/// Characters shown before the match when a long line is cut.
+const LINE_LEAD_CHARS: usize = 80;
+
+/// Code search tool that shells out to ripgrep and returns matches grouped by file.
 pub struct SearchCodeTool {
     workspace_root: PathBuf,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct ContextLine {
-    line_number: u64,
-    text: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct SearchMatch {
-    path: String,
-    line_number: u64,
-    column: u64,
-    end_column: u64,
-    matched_text: String,
-    line_text: String,
-    before_context: Vec<ContextLine>,
-    after_context: Vec<ContextLine>,
-}
-
-#[derive(Debug, Serialize)]
-struct SearchResponse {
-    pattern: String,
-    mode: &'static str,
-    path: String,
-    glob: Option<String>,
-    case_sensitive: bool,
-    word: bool,
-    context_before: usize,
-    context_after: usize,
-    max_results: usize,
-    total_matches: usize,
-    returned_matches: usize,
-    truncated: bool,
-    matches: Vec<SearchMatch>,
 }
 
 impl SearchCodeTool {
@@ -81,34 +55,135 @@ fn relative_search_root(workspace_root: &Path, scope: Option<&str>) -> Result<St
         .map_err(|_| "Failed to render search path relative to workspace".into())
 }
 
-fn json_text(value: Option<&Value>) -> String {
-    value
-        .and_then(|value| value.get("text"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+fn json_text(value: &Value) -> &str {
+    value.get("text").and_then(Value::as_str).unwrap_or("")
 }
 
-fn trimmed_line_text(value: &Value) -> String {
-    json_text(value.get("lines"))
-        .trim_end_matches('\n')
-        .trim_end_matches('\r')
-        .to_string()
-}
-
-fn normalize_result_path(path: String) -> String {
-    if path == "." {
-        path
-    } else {
-        path.trim_start_matches("./").to_string()
+/// The part of `line` worth showing: all of it, or a window around the byte offset `at`.
+fn clip_line(line: &str, at: usize) -> String {
+    let line = line.trim_end();
+    if line.chars().count() <= MAX_LINE_CHARS {
+        return line.to_string();
     }
+    let before = line
+        .char_indices()
+        .take_while(|(index, _)| *index < at)
+        .count();
+    let skip = before.saturating_sub(LINE_LEAD_CHARS);
+    let window: String = line.chars().skip(skip).take(MAX_LINE_CHARS).collect();
+    let lead = if skip > 0 { "…" } else { "" };
+    let tail = if skip + MAX_LINE_CHARS < line.chars().count() {
+        "…"
+    } else {
+        ""
+    };
+    format!("{lead}{window}{tail}")
 }
 
-fn parse_context_line(data: &Value) -> Option<ContextLine> {
-    Some(ContextLine {
-        line_number: data.get("line_number")?.as_u64()?,
-        text: trimmed_line_text(data),
-    })
+/// Renders ripgrep's JSON events as compact text.
+///
+/// Each file is a heading, followed by `line:column: text` for a match and `line- text` for
+/// context. Repeating the path and field names per match would cost several times the tokens.
+struct Report {
+    max_results: usize,
+    context: bool,
+    text: String,
+    path: String,
+    path_shown: bool,
+    last_line: Option<u64>,
+    shown: usize,
+    total: usize,
+}
+
+impl Report {
+    fn new(max_results: usize, context: bool) -> Self {
+        Self {
+            max_results,
+            context,
+            text: String::new(),
+            path: String::new(),
+            path_shown: false,
+            last_line: None,
+            shown: 0,
+            total: 0,
+        }
+    }
+
+    fn add(&mut self, event: &Value) {
+        let data = &event["data"];
+        match event["type"].as_str() {
+            Some("begin") => {
+                let path = json_text(&data["path"]);
+                self.path = path.strip_prefix("./").unwrap_or(path).to_string();
+                self.path_shown = false;
+                self.last_line = None;
+            }
+            Some("context") if self.shown < self.max_results => {
+                let line = data["line_number"].as_u64().unwrap_or(0);
+                self.start_line(line);
+                let text = clip_line(json_text(&data["lines"]), 0);
+                let _ = writeln!(self.text, "{line}- {text}");
+            }
+            Some("match") => self.add_match(data),
+            _ => {}
+        }
+    }
+
+    fn add_match(&mut self, data: &Value) {
+        let starts: Vec<usize> = data["submatches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|submatch| submatch["start"].as_u64())
+            .filter_map(|start| usize::try_from(start).ok())
+            .collect();
+        self.total += starts.len();
+        let room = self.max_results.saturating_sub(self.shown);
+        let Some(first) = starts.first().filter(|_| room > 0) else {
+            return;
+        };
+        self.shown += starts.len().min(room);
+        let line = data["line_number"].as_u64().unwrap_or(0);
+        self.start_line(line);
+        let columns = starts
+            .iter()
+            .take(room)
+            .map(|start| (start + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let text = clip_line(json_text(&data["lines"]), *first);
+        let _ = writeln!(self.text, "{line}:{columns}: {text}");
+    }
+
+    /// Write the file heading before its first line, and mark gaps between context blocks.
+    fn start_line(&mut self, line: u64) {
+        if !self.path_shown {
+            if !self.text.is_empty() {
+                self.text.push('\n');
+            }
+            self.text.push_str(&self.path);
+            self.text.push('\n');
+            self.path_shown = true;
+        } else if self.last_line.is_some_and(|last| line > last + 1) && self.context {
+            self.text.push_str("--\n");
+        }
+        self.last_line = Some(line);
+    }
+
+    fn finish(mut self, stopped: bool) -> String {
+        if self.total == 0 {
+            return "No matches".into();
+        }
+        if self.total > self.shown {
+            let more = if stopped { "more than " } else { "" };
+            let _ = write!(
+                self.text,
+                "\n[showing {} of {more}{} matches; narrow with path, glob, or a more specific pattern]",
+                self.shown, self.total
+            );
+        }
+        self.text.trim_end().to_string()
+    }
 }
 
 #[async_trait::async_trait]
@@ -116,7 +191,9 @@ impl ToolExecutor for SearchCodeTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "search_code".into(),
-            description: "Search code with ripgrep and return structured JSON match objects".into(),
+            description:
+                "Search code with ripgrep. Matches are grouped by file as `line:column: text`"
+                    .into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -154,7 +231,7 @@ impl ToolExecutor for SearchCodeTool {
                     },
                     "max_results": {
                         "type": "integer",
-                        "description": "Maximum number of match objects to return"
+                        "description": "Maximum number of matches to return (default 100)"
                     }
                 },
                 "required": ["pattern"]
@@ -200,14 +277,19 @@ impl ToolExecutor for SearchCodeTool {
         let word = call.input["word"].as_bool().unwrap_or(false);
         let context_before = call.input["context_before"].as_u64().unwrap_or(0) as usize;
         let context_after = call.input["context_after"].as_u64().unwrap_or(0) as usize;
-        let max_results = call.input["max_results"].as_u64().unwrap_or(100) as usize;
+        let max_results = call.input["max_results"]
+            .as_u64()
+            .map_or(DEFAULT_MAX_RESULTS, |max| {
+                usize::try_from(max).unwrap_or(usize::MAX)
+            });
 
         let mut cmd = tokio::process::Command::new("rg");
         cmd.arg("--json")
             .arg("--color=never")
-            .arg(pattern.as_str())
-            .arg(search_root.as_str())
             .current_dir(&self.workspace_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         if fixed_strings {
@@ -229,238 +311,184 @@ impl ToolExecutor for SearchCodeTool {
             cmd.arg("--glob").arg(glob);
         }
 
-        let output = match cmd.output().await {
-            Ok(output) => output,
-            Err(err) => {
-                return ToolResult {
-                    call_id: call.id.clone(),
-                    success: false,
-                    output: String::new(),
-                    error: Some(format!("Failed to run ripgrep: {err}")),
-                };
-            }
+        // `-e` and `--` keep a pattern such as `-> Result` from being read as an option.
+        cmd.arg("-e").arg(&pattern).arg("--").arg(&search_root);
+
+        let report = Report::new(max_results, context_before + context_after > 0);
+        let (output, error) = match run_search(cmd, report).await {
+            Ok(output) => (output, None),
+            Err(error) => (String::new(), Some(error)),
         };
-
-        let exit_code = output.status.code().unwrap_or(-1);
-        if !matches!(exit_code, 0 | 1) {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return ToolResult {
-                call_id: call.id.clone(),
-                success: false,
-                output: String::new(),
-                error: Some(if stderr.is_empty() {
-                    format!("ripgrep failed with exit code {exit_code}")
-                } else {
-                    format!("ripgrep failed with exit code {exit_code}: {stderr}")
-                }),
-            };
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut matches: Vec<SearchMatch> = Vec::new();
-        let mut total_matches = 0_usize;
-        let mut truncated = false;
-        let mut before_context_buffer = VecDeque::new();
-        let mut pending_after_match_indices: Vec<usize> = Vec::new();
-        let mut pending_after_remaining = 0_usize;
-
-        for raw_line in stdout.lines() {
-            if raw_line.trim().is_empty() {
-                continue;
-            }
-
-            let event: Value = match serde_json::from_str(raw_line) {
-                Ok(event) => event,
-                Err(err) => {
-                    return ToolResult {
-                        call_id: call.id.clone(),
-                        success: false,
-                        output: String::new(),
-                        error: Some(format!("Failed to parse ripgrep JSON output: {err}")),
-                    };
-                }
-            };
-
-            let Some(kind) = event.get("type").and_then(Value::as_str) else {
-                continue;
-            };
-            let data = event.get("data").unwrap_or(&Value::Null);
-
-            match kind {
-                "context" => {
-                    let Some(context_line) = parse_context_line(data) else {
-                        continue;
-                    };
-                    if pending_after_remaining > 0 && !pending_after_match_indices.is_empty() {
-                        for index in &pending_after_match_indices {
-                            if let Some(entry) = matches.get_mut(*index) {
-                                entry.after_context.push(context_line.clone());
-                            }
-                        }
-                        pending_after_remaining = pending_after_remaining.saturating_sub(1);
-                        if pending_after_remaining == 0 {
-                            pending_after_match_indices.clear();
-                        }
-                    }
-                    if context_before > 0 {
-                        before_context_buffer.push_back(context_line);
-                        while before_context_buffer.len() > context_before {
-                            before_context_buffer.pop_front();
-                        }
-                    }
-                }
-                "match" => {
-                    let path = normalize_result_path(json_text(data.get("path")));
-                    let line_number = data.get("line_number").and_then(Value::as_u64).unwrap_or(0);
-                    let line_text = trimmed_line_text(data);
-                    let before_context = before_context_buffer.iter().cloned().collect::<Vec<_>>();
-                    before_context_buffer.clear();
-                    pending_after_match_indices.clear();
-                    pending_after_remaining = context_after;
-
-                    let submatches = data
-                        .get("submatches")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    for submatch in submatches {
-                        total_matches += 1;
-                        if matches.len() >= max_results {
-                            truncated = true;
-                            continue;
-                        }
-                        let start = submatch.get("start").and_then(Value::as_u64).unwrap_or(0);
-                        let end = submatch.get("end").and_then(Value::as_u64).unwrap_or(start);
-                        let matched_text = json_text(submatch.get("match"));
-                        matches.push(SearchMatch {
-                            path: path.clone(),
-                            line_number,
-                            column: start + 1,
-                            end_column: end + 1,
-                            matched_text,
-                            line_text: line_text.clone(),
-                            before_context: before_context.clone(),
-                            after_context: Vec::new(),
-                        });
-                        pending_after_match_indices.push(matches.len() - 1);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let response = SearchResponse {
-            pattern,
-            mode: if fixed_strings { "literal" } else { "regex" },
-            path: search_root,
-            glob,
-            case_sensitive,
-            word,
-            context_before,
-            context_after,
-            max_results,
-            total_matches,
-            returned_matches: matches.len(),
-            truncated,
-            matches,
-        };
-
-        match serde_json::to_string_pretty(&response) {
-            Ok(output) => ToolResult {
-                call_id: call.id.clone(),
-                success: true,
-                output,
-                error: None,
-            },
-            Err(err) => ToolResult {
-                call_id: call.id.clone(),
-                success: false,
-                output: String::new(),
-                error: Some(format!("Failed to serialize search results: {err}")),
-            },
+        ToolResult {
+            call_id: call.id.clone(),
+            success: error.is_none(),
+            output,
+            error,
         }
     }
+}
+
+/// Run ripgrep and render its events as they arrive, so a broad search is never held in memory.
+async fn run_search(
+    mut command: tokio::process::Command,
+    mut report: Report,
+) -> Result<String, String> {
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("Failed to run ripgrep: {err}"))?;
+    let stdout = child.stdout.take().ok_or("ripgrep has no output pipe")?;
+    let mut stderr = child.stderr.take().ok_or("ripgrep has no error pipe")?;
+
+    // Read on its own task: a full error pipe would stop ripgrep from writing matches.
+    let errors = tokio::spawn(async move {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text).await;
+        text
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|err| format!("Failed to read ripgrep output: {err}"))?
+    {
+        let event: Value = serde_json::from_str(&line)
+            .map_err(|err| format!("Failed to parse ripgrep JSON output: {err}"))?;
+        report.add(&event);
+        if report.total >= report.shown + MAX_COUNTED_MATCHES {
+            return Ok(report.finish(true));
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|err| format!("Failed to run ripgrep: {err}"))?;
+    let exit_code = status.code().unwrap_or(-1);
+    // ripgrep also exits with 2 when it searched most files but could not read some.
+    if !matches!(exit_code, 0 | 1) && report.total == 0 {
+        let errors = errors.await.unwrap_or_default();
+        let errors = String::from_utf8_lossy(&errors);
+        let detail = errors.trim();
+        return Err(if detail.is_empty() {
+            format!("ripgrep failed with exit code {exit_code}")
+        } else {
+            format!("ripgrep failed with exit code {exit_code}: {detail}")
+        });
+    }
+    Ok(report.finish(false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn make_call(input: serde_json::Value) -> ToolCall {
-        ToolCall {
-            id: "call-1".into(),
-            name: "search_code".into(),
-            input,
+    async fn search(files: &[(&str, &str)], input: serde_json::Value) -> ToolResult {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, content) in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+            std::fs::write(path, content).expect("write");
         }
+        SearchCodeTool::new(dir.path().to_path_buf())
+            .execute(&ToolCall {
+                id: "call-1".into(),
+                name: "search_code".into(),
+                input,
+            })
+            .await
     }
 
     #[tokio::test]
-    async fn search_code_returns_structured_literal_matches() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(
-            src.join("lib.rs"),
-            "fn alpha() {}\nfn beta() { alpha(); }\n",
+    async fn matches_are_grouped_by_file_with_line_and_column() {
+        let result = search(
+            &[(
+                "src/lib.rs",
+                "fn alpha() {}\nfn beta() { alpha(); alpha(); }\n",
+            )],
+            serde_json::json!({ "pattern": "alpha", "fixed_strings": true, "glob": "*.rs" }),
         )
-        .unwrap();
-
-        let tool = SearchCodeTool::new(dir.path().to_path_buf());
-        let result = tool
-            .execute(&make_call(serde_json::json!({
-                "pattern": "alpha",
-                "fixed_strings": true,
-                "glob": "*.rs",
-                "max_results": 10
-            })))
-            .await;
-
+        .await;
         assert!(result.success, "{result:?}");
-        let output: Value = serde_json::from_str(&result.output).unwrap();
-        assert_eq!(output["mode"], "literal");
-        assert_eq!(output["total_matches"], 2);
-        assert_eq!(output["returned_matches"], 2);
-        assert_eq!(output["matches"][0]["path"], "src/lib.rs");
-        assert_eq!(output["matches"][0]["line_number"], 1);
-        assert_eq!(output["matches"][1]["line_number"], 2);
+        assert_eq!(
+            result.output,
+            "src/lib.rs\n1:4: fn alpha() {}\n2:13,22: fn beta() { alpha(); alpha(); }"
+        );
     }
 
     #[tokio::test]
-    async fn search_code_treats_no_matches_as_success() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("main.rs"), "fn present() {}\n").unwrap();
-
-        let tool = SearchCodeTool::new(dir.path().to_path_buf());
-        let result = tool
-            .execute(&make_call(serde_json::json!({
-                "pattern": "missing_symbol",
-                "fixed_strings": true
-            })))
-            .await;
-
+    async fn no_matches_is_a_success() {
+        let result = search(
+            &[("main.rs", "fn present() {}\n")],
+            serde_json::json!({ "pattern": "missing_symbol" }),
+        )
+        .await;
         assert!(result.success, "{result:?}");
-        let output: Value = serde_json::from_str(&result.output).unwrap();
-        assert_eq!(output["total_matches"], 0);
-        assert_eq!(output["returned_matches"], 0);
-        assert_eq!(output["matches"].as_array().unwrap().len(), 0);
+        assert_eq!(result.output, "No matches");
     }
 
     #[tokio::test]
-    async fn search_code_supports_literal_metacharacters() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("main.rs"), "fn call() { foo.bar(); }\n").unwrap();
+    async fn fixed_strings_match_metacharacters_literally() {
+        let result = search(
+            &[("main.rs", "foo.bar();\nfooxbar();\n")],
+            serde_json::json!({ "pattern": "foo.bar", "fixed_strings": true }),
+        )
+        .await;
+        assert_eq!(result.output, "main.rs\n1:1: foo.bar();");
+    }
 
-        let tool = SearchCodeTool::new(dir.path().to_path_buf());
-        let result = tool
-            .execute(&make_call(serde_json::json!({
-                "pattern": "foo.bar",
-                "fixed_strings": true
-            })))
-            .await;
-
+    #[tokio::test]
+    async fn pattern_that_looks_like_an_option_is_searched() {
+        let result = search(
+            &[("main.rs", "fn a() -> u8 { 1 }\n")],
+            serde_json::json!({ "pattern": "-> u8", "fixed_strings": true }),
+        )
+        .await;
         assert!(result.success, "{result:?}");
-        let output: Value = serde_json::from_str(&result.output).unwrap();
-        assert_eq!(output["total_matches"], 1);
-        assert_eq!(output["matches"][0]["matched_text"], "foo.bar");
+        assert_eq!(result.output, "main.rs\n1:8: fn a() -> u8 { 1 }");
+    }
+
+    #[tokio::test]
+    async fn context_lines_are_marked_and_gaps_are_shown() {
+        let result = search(
+            &[("a.txt", "one\nhit\nthree\nfour\nfive\nsix\nhit\n")],
+            serde_json::json!({ "pattern": "hit", "context_before": 1, "context_after": 1 }),
+        )
+        .await;
+        assert_eq!(
+            result.output,
+            "a.txt\n1- one\n2:1: hit\n3- three\n--\n6- six\n7:1: hit"
+        );
+    }
+
+    #[tokio::test]
+    async fn results_past_the_limit_are_counted_not_shown() {
+        let result = search(
+            &[("a.txt", &"hit\n".repeat(30))],
+            serde_json::json!({ "pattern": "hit", "max_results": 2 }),
+        )
+        .await;
+        assert_eq!(result.output.matches(": hit").count(), 2);
+        assert!(result.output.contains("showing 2 of 30 matches"));
+    }
+
+    #[tokio::test]
+    async fn long_lines_are_cut_around_the_match() {
+        let line = format!("{}needle{}\n", "a".repeat(5_000), "b".repeat(5_000));
+        let result = search(
+            &[("min.js", &line)],
+            serde_json::json!({ "pattern": "needle" }),
+        )
+        .await;
+        assert!(result.output.contains("1:5001: …a"));
+        assert!(result.output.contains("needle"));
+        assert!(result.output.chars().count() < 400, "{}", result.output);
+    }
+
+    #[tokio::test]
+    async fn invalid_regex_reports_the_reason() {
+        let result = search(&[("a.txt", "x")], serde_json::json!({ "pattern": "(" })).await;
+        assert!(!result.success);
+        assert!(result.error.unwrap_or_default().contains("regex"));
     }
 }
