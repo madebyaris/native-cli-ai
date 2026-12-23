@@ -1800,7 +1800,7 @@ mod loop_tests {
                     call(
                         "b1",
                         "execute_bash",
-                        json!({ "command": "cd app && npm test 2>&1 | tail -20" }),
+                        json!({ "command": "cd app && npm test 2>&1" }),
                     ),
                     StreamChunk::Done,
                 ]),

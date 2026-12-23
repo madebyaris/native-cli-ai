@@ -136,24 +136,39 @@ const OTHER_CHECK_PREFIXES: &[&str] = &[
     "mypy",
 ];
 
-/// Whether a shell command line runs a build, test, or lint command in any of its steps.
+/// Whether a shell command line succeeds only if a build, test, or lint command in it passed.
+///
+/// The check has to decide the exit status of the whole line, so one that is piped into another
+/// command, followed by `||`, or followed by a separate statement does not count.
 pub(crate) fn runs_validation(command: &str) -> bool {
-    command
-        .split(['\n', ';', '&', '|', '(', ')'])
-        .map(|step| {
-            let words = step.split_whitespace().skip_while(|word| {
-                matches!(*word, "time" | "env") || word.split_once('=').is_some_and(is_assignment)
-            });
-            words.collect::<Vec<_>>().join(" ")
+    let command = command.replace("2>&1", " ");
+    let Some(last) = command
+        .split(['\n', ';'])
+        .map(str::trim)
+        .rfind(|statement| !statement.is_empty())
+    else {
+        return false;
+    };
+    last.split("&&").all(|step| !step.contains(['|', '&'])) && last.split("&&").any(is_check)
+}
+
+fn is_check(step: &str) -> bool {
+    let step = step
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+        .split_whitespace()
+        .skip_while(|word| {
+            matches!(*word, "time" | "env") || word.split_once('=').is_some_and(is_assignment)
         })
-        .any(|step| {
-            ALLOWED_VALIDATION_PREFIXES
-                .iter()
-                .chain(OTHER_CHECK_PREFIXES)
-                .any(|check| {
-                    step.strip_prefix(check)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ':']))
-                })
+        // A toolchain, as in `cargo +stable test`.
+        .filter(|word| !word.starts_with('+'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    ALLOWED_VALIDATION_PREFIXES
+        .iter()
+        .chain(OTHER_CHECK_PREFIXES)
+        .any(|check| {
+            step.strip_prefix(check)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ':']))
         })
 }
 
@@ -169,14 +184,26 @@ mod allowlist_tests {
     fn checks_are_found_in_shell_command_lines() {
         for command in [
             "cargo test",
-            "cd app && npm test 2>&1 | tail -20",
+            "cd app && npm test 2>&1",
+            "(cd app && cargo +stable test)",
+            "cargo build && ls",
             "CI=1 RUST_LOG=off cargo clippy --workspace",
             "npm run test:unit",
             "npm ci; node --test tests/",
         ] {
             assert!(runs_validation(command), "{command}");
         }
-        for command in ["ls", "echo cargo test", "cat tsconfig.json", "tsconfig"] {
+        for command in [
+            "",
+            "ls",
+            "echo cargo test",
+            "cat tsconfig.json",
+            "tsconfig",
+            "npm test 2>&1 | tail -20",
+            "cargo test || true",
+            "cargo test; echo done",
+            "cargo test &",
+        ] {
             assert!(!runs_validation(command), "{command}");
         }
     }
