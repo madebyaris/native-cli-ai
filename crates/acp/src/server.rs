@@ -17,7 +17,7 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::{Client, ConnectionTo, Error, Responder};
 use nca_common::config::{NcaConfig, PermissionMode};
 use nca_runtime::session_store::SessionStore;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,6 +47,7 @@ pub struct AcpServer {
     max_live: usize,
     elicitation: Arc<AtomicBool>,
     supports_compaction: Arc<AtomicBool>,
+    migrated_workspaces: Mutex<HashSet<PathBuf>>,
 }
 
 impl AcpServer {
@@ -72,13 +73,14 @@ impl AcpServer {
             max_live,
             elicitation: Arc::new(AtomicBool::new(false)),
             supports_compaction: Arc::new(AtomicBool::new(false)),
+            migrated_workspaces: Mutex::new(HashSet::new()),
         }
     }
 
     /// Config for one workspace: the workspace's own `.nca/config.toml` layered
     /// over the global file, with the command-line overrides re-applied.
-    fn config_for(&self, cwd: &Path) -> NcaConfig {
-        self.config_for_with_servers(cwd, &[])
+    async fn config_for(&self, cwd: &Path) -> NcaConfig {
+        self.config_for_with_servers(cwd, &[]).await
     }
 
     /// Config for one workspace, plus the MCP servers the ACP client supplied for this
@@ -86,10 +88,12 @@ impl AcpServer {
     /// trackers) as MCP servers; ignoring them would leave the agent without capabilities
     /// the user already has open. Servers named in the workspace config win on a clash,
     /// so a local override stays authoritative.
-    fn config_for_with_servers(&self, cwd: &Path, servers: &[McpServer]) -> NcaConfig {
+    async fn config_for_with_servers(&self, cwd: &Path, servers: &[McpServer]) -> NcaConfig {
         // session/new and session/load accept any workspace path, so migrate
-        // that workspace rather than only the process cwd.
-        let mut config = match NcaConfig::load_for_workspace(cwd) {
+        // that workspace rather than only the process cwd. Run the copy off the
+        // Tokio worker and only once per workspace in this process.
+        self.prepare_workspace(cwd).await;
+        let mut config = match NcaConfig::load_for_workspace_readonly(cwd) {
             Ok(config) => config,
             Err(error) => {
                 tracing::warn!(error = %error, workspace = %cwd.display(), "workspace config load failed; using startup config");
@@ -284,7 +288,7 @@ impl AcpServer {
     ) -> Result<(NcaConfig, String, PermissionMode), String> {
         let cwd = canonicalize(&request.cwd)?;
         let session_id = request.session_id.0.to_string();
-        let store = self.store(&cwd);
+        let store = self.store(&cwd).await;
         let state = store
             .load(&session_id)
             .await
@@ -297,12 +301,12 @@ impl AcpServer {
             ));
         }
 
+        let config = self.config_for(&cwd).await;
         let slot = {
             let mut sessions = self.sessions.lock().await;
             sessions
                 .entry(session_id.clone())
                 .or_insert_with(|| {
-                    let config = self.config_for(&cwd);
                     SessionSlot::new(
                         session_id.clone(),
                         cwd.clone(),
@@ -322,6 +326,7 @@ impl AcpServer {
 
         let log_path = self
             .store(&cwd)
+            .await
             .sessions_dir()
             .join(format!("{session_id}.events.jsonl"));
         let last_id = history::replay(&log_path, &request.session_id, &cx, &cwd).await?;
@@ -349,7 +354,7 @@ impl AcpServer {
             Some(cwd) => canonicalize(&cwd)?,
             None => canonicalize(&std::env::current_dir().map_err(|e| e.to_string())?)?,
         };
-        let store = self.store(&cwd);
+        let store = self.store(&cwd).await;
         let ids = store.list().await.map_err(|e| e.to_string())?;
         let mut sessions = Vec::new();
         for id in ids {
@@ -448,7 +453,7 @@ impl AcpServer {
     ) -> Result<Arc<SessionSlot>, String> {
         let cwd = canonicalize(&cwd)?;
         let id = new_session_id();
-        let config = self.config_for_with_servers(&cwd, client_servers);
+        let config = self.config_for_with_servers(&cwd, client_servers).await;
         let slot = SessionSlot::new(
             id,
             cwd.clone(),
@@ -505,7 +510,7 @@ impl AcpServer {
         if let Some(slot) = slot {
             slot.discard().await;
         }
-        let result = self.store(&cwd).delete(&id).await;
+        let result = self.store(&cwd).await.delete(&id).await;
         self.known_sessions.lock().await.remove(&id);
         match result {
             Ok(()) => responder.respond(DeleteSessionResponse::new()),
@@ -553,9 +558,31 @@ impl AcpServer {
         self.sessions.lock().await.get(id.0.as_ref()).cloned()
     }
 
-    fn store(&self, cwd: &Path) -> SessionStore {
-        let config = self.config_for(cwd);
+    async fn store(&self, cwd: &Path) -> SessionStore {
+        let config = self.config_for(cwd).await;
         SessionStore::new(nca_common::config::resolve_sessions_dir(&config, cwd))
+    }
+
+    async fn prepare_workspace(&self, cwd: &Path) {
+        let mut migrated = self.migrated_workspaces.lock().await;
+        if migrated.contains(cwd) {
+            return;
+        }
+        let path = cwd.to_path_buf();
+        match tokio::task::spawn_blocking(move || {
+            nca_common::config::migrate_workspace_data_if_needed(&path)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, workspace = %cwd.display(), "workspace data migration skipped");
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, workspace = %cwd.display(), "workspace migration task failed");
+            }
+        }
+        migrated.insert(cwd.to_path_buf());
     }
 }
 

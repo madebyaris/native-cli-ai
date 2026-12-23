@@ -12,7 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 const CACHE_FILE: &str = "mcp-tools.json";
 const LOCK_FILE: &str = "mcp-tools.lock";
 
@@ -59,12 +59,7 @@ pub fn store_cached_tools(workspace_root: &Path, server: &McpServerConfig, tools
         let _ = fs::create_dir_all(parent);
     }
     let lock_path = path.with_file_name(LOCK_FILE);
-    let Ok(lock) = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-    else {
+    let Ok(lock) = open_lock_file(&lock_path) else {
         return;
     };
     if lock_exclusive(&lock).is_err() {
@@ -101,39 +96,54 @@ fn read_cache(path: &Path) -> Option<CacheFile> {
 
 fn fingerprint(server: &McpServerConfig) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(server.name.as_bytes());
-    hasher.update([0]);
-    hasher.update(server.command.as_bytes());
-    hasher.update([0]);
-    hasher.update(server.args.join("\u{1f}").as_bytes());
-    hasher.update([0]);
-    hasher.update(server.url.as_deref().unwrap_or("").as_bytes());
-    hasher.update([0]);
-    hasher.update(
+    hash_field(&mut hasher, b"name", Some(server.name.as_str()));
+    hash_field(&mut hasher, b"command", Some(server.command.as_str()));
+    hasher.update(b"args");
+    hasher.update((server.args.len() as u64).to_le_bytes());
+    for arg in &server.args {
+        hash_bytes(&mut hasher, arg.as_bytes());
+    }
+    hash_field(&mut hasher, b"url", server.url.as_deref());
+    hash_field(
+        &mut hasher,
+        b"cwd",
         server
             .cwd
             .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
-            .as_bytes(),
+            .map(|path| path.to_string_lossy())
+            .as_deref(),
     );
-    hasher.update([0]);
+    hasher.update(b"env");
+    hasher.update((server.env.len() as u64).to_le_bytes());
     for (key, value) in &server.env {
-        hasher.update(key.as_bytes());
-        hasher.update([0]);
-        hasher.update(value.as_bytes());
-        hasher.update([0]);
+        hash_bytes(&mut hasher, key.as_bytes());
+        hash_bytes(&mut hasher, value.as_bytes());
     }
+    hasher.update(b"headers");
+    hasher.update((server.headers.len() as u64).to_le_bytes());
     for (key, value) in &server.headers {
-        hasher.update(key.as_bytes());
-        hasher.update([0]);
-        hasher.update(value.as_bytes());
-        hasher.update([0]);
+        hash_bytes(&mut hasher, key.as_bytes());
+        hash_bytes(&mut hasher, value.as_bytes());
     }
-    hasher.update(server.bearer_token_env.as_deref().unwrap_or("").as_bytes());
-    hasher.update([0]);
-    hasher.update(command_stamp(server).as_bytes());
+    hash_field(&mut hasher, b"bearer", server.bearer_token_env.as_deref());
+    hash_field(&mut hasher, b"stamp", Some(&command_stamp(server)));
     format!("{:x}", hasher.finalize())
+}
+
+fn hash_field(hasher: &mut Sha256, label: &[u8], value: Option<&str>) {
+    hasher.update(label);
+    match value {
+        Some(value) => {
+            hasher.update([1]);
+            hash_bytes(hasher, value.as_bytes());
+        }
+        None => hasher.update([0]),
+    }
+}
+
+fn hash_bytes(hasher: &mut Sha256, value: &[u8]) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value);
 }
 
 fn command_stamp(server: &McpServerConfig) -> String {
@@ -167,6 +177,36 @@ fn resolve_command(command: &str) -> PathBuf {
     path.to_path_buf()
 }
 
+fn open_lock_file(path: &Path) -> Result<fs::File, String> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+        let start = std::time::Instant::now();
+        loop {
+            match options.open(path) {
+                Ok(file) => return Ok(file),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(32) =>
+                {
+                    if start.elapsed() > std::time::Duration::from_secs(5) {
+                        return Err(error.to_string());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        options.open(path).map_err(|e| e.to_string())
+    }
+}
+
 fn lock_exclusive(file: &fs::File) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -188,5 +228,52 @@ fn unlock_exclusive(file: &fs::File) {
     #[cfg(not(unix))]
     {
         let _ = file;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn server() -> McpServerConfig {
+        McpServerConfig {
+            name: "demo".into(),
+            command: "mcp-server".into(),
+            args: vec!["a".into(), "b".into()],
+            env: BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+            bearer_token_env: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_joined_arguments() {
+        let mut split = server();
+        split.args = vec!["a".into(), "b".into()];
+        let mut joined = server();
+        joined.args = vec!["a\u{1f}b".into()];
+        assert_ne!(fingerprint(&split), fingerprint(&joined));
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_env_from_headers() {
+        let mut with_env = server();
+        with_env.env.insert("TOKEN".into(), "secret".into());
+        let mut with_header = server();
+        with_header.headers.insert("TOKEN".into(), "secret".into());
+        assert_ne!(fingerprint(&with_env), fingerprint(&with_header));
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_absent_and_empty_url() {
+        let mut absent = server();
+        absent.url = None;
+        let mut empty = server();
+        empty.url = Some(String::new());
+        assert_ne!(fingerprint(&absent), fingerprint(&empty));
     }
 }

@@ -257,12 +257,15 @@ fn stamps_match(sessions_dir: &Path, stamps: &[FileStamp], ids: &[String]) -> bo
     if stamps.len() != ids.len() {
         return false;
     }
-    ids.iter().all(|id| {
-        let Some(current) = file_stamp(sessions_dir, id) else {
+    let mut current = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(stamp) = file_stamp(sessions_dir, id) else {
             return false;
         };
-        stamps.iter().any(|stamp| stamp == &current)
-    })
+        current.push(stamp);
+    }
+    current.sort_by(|left, right| left.id.cmp(&right.id));
+    current == stamps
 }
 
 fn file_stamp(sessions_dir: &Path, id: &str) -> Option<FileStamp> {
@@ -328,12 +331,7 @@ impl IndexLock {
     fn acquire(sessions_dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(sessions_dir).map_err(|e| e.to_string())?;
         let path = sessions_dir.join(LOCK_FILE);
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| e.to_string())?;
+        let file = open_lock_file(&path)?;
         lock_exclusive(&file)?;
         Ok(Self { file })
     }
@@ -342,6 +340,38 @@ impl IndexLock {
 impl Drop for IndexLock {
     fn drop(&mut self) {
         unlock_exclusive(&self.file);
+    }
+}
+
+fn open_lock_file(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // share_mode 0 keeps the handle exclusive until it is dropped, including
+        // after a crash. Retry briefly while another process holds the lock.
+        options.share_mode(0);
+        let start = std::time::Instant::now();
+        loop {
+            match options.open(path) {
+                Ok(file) => return Ok(file),
+                Err(error)
+                    if error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(32) =>
+                {
+                    if start.elapsed() > std::time::Duration::from_secs(5) {
+                        return Err(error.to_string());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        options.open(path).map_err(|e| e.to_string())
     }
 }
 

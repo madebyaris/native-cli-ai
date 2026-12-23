@@ -60,6 +60,28 @@ enum UiWake {
     State,
 }
 
+struct TuiWorkerGuard {
+    input_stop: Arc<AtomicBool>,
+    input_pause: Arc<AtomicBool>,
+    version_tx: tokio::sync::watch::Sender<u64>,
+    input_thread: Option<std::thread::JoinHandle<()>>,
+    state_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for TuiWorkerGuard {
+    fn drop(&mut self) {
+        self.input_pause.store(false, Ordering::Relaxed);
+        self.input_stop.store(true, Ordering::Relaxed);
+        let _ = self.version_tx.send(u64::MAX);
+        if let Some(handle) = self.input_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.state_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum TuiCmd {
     Submit(String),
@@ -305,6 +327,13 @@ pub fn run_blocking(
         }
     });
     drop(wake_tx);
+    let _worker_guard = TuiWorkerGuard {
+        input_stop: input_stop.clone(),
+        input_pause: input_pause.clone(),
+        version_tx: version_tx.clone(),
+        input_thread: Some(input_thread),
+        state_thread: Some(state_thread),
+    };
 
     if show_run_banner && let Ok(mut g) = state.lock() {
         g.blocks.push(DisplayBlock::System(
@@ -3194,10 +3223,6 @@ pub fn run_blocking(
         }
     }
 
-    input_stop.store(true, Ordering::Relaxed);
-    let _ = version_tx.send(u64::MAX);
-    let _ = input_thread.join();
-    let _ = state_thread.join();
     restore_terminal();
     let _ = execute!(stdout(), MoveToColumn(0));
     Ok(())
