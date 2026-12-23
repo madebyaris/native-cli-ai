@@ -218,6 +218,7 @@ struct WindowScan {
     carry: String,
     saw_bytes: bool,
     pending_discarded_line: bool,
+    carry_truncated: bool,
 }
 
 impl WindowScan {
@@ -235,6 +236,7 @@ impl WindowScan {
             carry: String::new(),
             saw_bytes: false,
             pending_discarded_line: false,
+            carry_truncated: false,
         }
     }
 
@@ -275,21 +277,22 @@ impl WindowScan {
 
     fn push_carry(&mut self, rest: &str) {
         // A single line with no newline must not grow without bound. Keep enough
-        // to satisfy the output cap, then drop the rest of that line.
+        // characters for the output cap, then drop the rest of that line.
         let cap = MAX_TOOL_OUTPUT_CHARS.saturating_mul(4);
-        if self.carry.len() >= cap {
+        let kept = self.carry.chars().count();
+        if kept >= cap {
+            self.carry_truncated = true;
             return;
         }
-        let room = cap - self.carry.len();
-        if rest.len() <= room {
-            self.carry.push_str(rest);
-            return;
+        let room = cap - kept;
+        for (taken, (idx, _)) in rest.char_indices().enumerate() {
+            if taken == room {
+                self.carry.push_str(&rest[..idx]);
+                self.carry_truncated = true;
+                return;
+            }
         }
-        let mut end = room;
-        while end > 0 && !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.carry.push_str(&rest[..end]);
+        self.carry.push_str(rest);
     }
 
     fn push_line(&mut self, line: &str) {
@@ -303,6 +306,14 @@ impl WindowScan {
             return;
         }
         self.window.push_str(line);
+        if self.carry_truncated {
+            if !self.window.ends_with('\n') {
+                self.window.push('\n');
+            }
+            self.window
+                .push_str("[line truncated. Pass start_line to continue.]\n");
+            self.carry_truncated = false;
+        }
         self.chars += line_chars;
         self.shown += 1;
     }
@@ -541,8 +552,12 @@ mod tests {
 
         assert!(result.success, "{result:?}");
         assert!(result.output.starts_with('y'));
-        assert!(result.output.len() <= MAX_TOOL_OUTPUT_CHARS * 4);
-        assert!(!result.output.contains('\n') || result.output.lines().count() <= 2);
+        assert!(
+            result
+                .output
+                .contains("[line truncated. Pass start_line to continue.]")
+        );
+        assert!(result.output.chars().count() <= MAX_TOOL_OUTPUT_CHARS * 4 + 80);
     }
 
     #[tokio::test]

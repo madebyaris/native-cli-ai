@@ -300,6 +300,7 @@ mod tests {
 
     #[test]
     fn cache_file_never_stores_raw_credentials() {
+        let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("NCA_HOME");

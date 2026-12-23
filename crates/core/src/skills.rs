@@ -196,25 +196,30 @@ fn append_stamp(key: &mut String, path: &Path) {
 
 fn append_tree_stamp(key: &mut String, root: &Path) {
     append_stamp(key, root);
-    stamp_tree(key, root, 0);
-}
-
-fn stamp_tree(key: &mut String, root: &Path, depth: usize) {
-    if depth > 8 {
-        return;
-    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        append_stamp(key, &path);
-        if let Ok(meta) = std::fs::metadata(&path) {
-            key.push('#');
-            key.push_str(&meta.len().to_string());
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        // Discovery reads only immediate children and `<child>/SKILL.md`, and it
+        // does not follow directory symlinks.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
         }
-        if path.is_dir() {
-            stamp_tree(key, &path, depth + 1);
+        append_stamp(key, &path);
+        key.push('#');
+        key.push_str(&meta.len().to_string());
+        if meta.is_dir() {
+            let skill_file = path.join("SKILL.md");
+            append_stamp(key, &skill_file);
+            if let Ok(skill_meta) = std::fs::symlink_metadata(&skill_file) {
+                key.push('#');
+                key.push_str(&skill_meta.len().to_string());
+            }
         }
     }
 }
@@ -1106,6 +1111,7 @@ Component management and styling...
 
     #[test]
     fn skill_cache_sees_a_skill_added_under_a_product_root() {
+        let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("NCA_HOME");

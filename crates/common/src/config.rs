@@ -2731,16 +2731,12 @@ mod tests {
     fn migrate_runs_for_a_workspace_that_is_not_the_process_cwd() {
         let home = tempfile::tempdir().expect("home");
         let ws = tempfile::tempdir().expect("ws");
-        let other = tempfile::tempdir().expect("other");
         let _guard = EnvGuard::set(&[("NCA_HOME", Some(home.path().to_str().unwrap()))]);
-        let previous = std::env::current_dir().unwrap();
-        std::env::set_current_dir(other.path()).unwrap();
 
         let legacy = ws.path().join(".nca/sessions");
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("away.json"), "{}").unwrap();
         let migrated = migrate_workspace_data_if_needed(ws.path());
-        std::env::set_current_dir(previous).unwrap();
 
         assert!(migrated.expect("migrate"));
         let dest = resolve_sessions_dir(&NcaConfig::default(), ws.path());

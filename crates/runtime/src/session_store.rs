@@ -7,6 +7,11 @@ pub struct SessionStore {
     sessions_dir: PathBuf,
 }
 
+fn session_save_lock(_session_id: &str) -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl SessionStore {
     pub fn new(sessions_dir: impl AsRef<Path>) -> Self {
         Self {
@@ -28,6 +33,7 @@ impl SessionStore {
 
     /// Synchronous save used by the store and by read-only CLI helpers' writers.
     pub fn save_sync(&self, session: &SessionState) -> Result<(), SessionStoreError> {
+        let _guard = session_save_lock(&session.meta.id);
         let path = self.sessions_dir.join(format!("{}.json", session.meta.id));
         let json = serde_json::to_string(session)
             .map_err(|e| SessionStoreError::Serialize(e.to_string()))?;

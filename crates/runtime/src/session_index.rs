@@ -311,7 +311,7 @@ fn file_stamp(sessions_dir: &Path, id: &str) -> Option<FileStamp> {
         modified_ns,
         changed_ns: file_changed_ns(&meta).unwrap_or(modified_ns),
         len: meta.len(),
-        prefix_hash: prefix_hash(&path)?,
+        prefix_hash: prefix_hash(&path).unwrap_or(0),
     })
 }
 
@@ -608,6 +608,21 @@ mod tests {
         assert!(unreadable.is_empty());
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].id, "chat");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_session_file_does_not_disable_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path(), "good", 10);
+        fs::write(dir.path().join("bad.json"), "{not json").unwrap();
+        let (first, unreadable) = load_snapshots(dir.path()).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(unreadable, vec!["bad".to_string()]);
+        let (second, unreadable_again) = load_snapshots(dir.path()).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(unreadable_again, vec!["bad".to_string()]);
+        assert!(dir.path().join(INDEX_FILE).is_file());
     }
 
     #[cfg(unix)]
