@@ -34,8 +34,8 @@ pub struct ShellOutput {
 
 /// Run `command` with `sh` in `cwd`.
 ///
-/// The command gets its own process group. A timeout, or dropping the returned future, kills the
-/// whole group, so a cancelled build does not keep running.
+/// The command gets its own process group, or a job object on Windows. A timeout, or dropping the
+/// returned future, kills the whole group, so a cancelled build does not keep running.
 pub async fn run(command: &str, cwd: &Path, limit: Duration) -> std::io::Result<ShellOutput> {
     let mut shell = tokio::process::Command::new("sh");
     shell
@@ -48,8 +48,11 @@ pub async fn run(command: &str, cwd: &Path, limit: Duration) -> std::io::Result<
         .kill_on_drop(true);
     #[cfg(unix)]
     shell.process_group(0);
+    // `Group::new` resumes it, once it is in the job that its children have to inherit.
+    #[cfg(windows)]
+    shell.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     let mut child = shell.spawn()?;
-    let group = ProcessGroup::track(child.id());
+    let group = ProcessGroup::track(&child)?;
 
     let mut stdout = Capture::default();
     let mut stderr = Capture::default();
@@ -242,8 +245,8 @@ impl Capture {
     }
 }
 
-/// Process groups of the commands running now, for [`stop_all`].
-static RUNNING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// Commands running now, by the process id of their shell, for [`stop_all`].
+static RUNNING: std::sync::Mutex<Vec<(u32, Group)>> = std::sync::Mutex::new(Vec::new());
 
 /// Kill every command still running. For a signal handler that is about to exit the process:
 /// commands have their own process group, so Ctrl-C in the terminal does not reach them.
@@ -252,26 +255,29 @@ pub fn stop_all() {
         .lock()
         .map(|mut running| std::mem::take(&mut *running))
         .unwrap_or_default();
-    running.into_iter().for_each(kill_group);
+    running.iter().for_each(|(_, group)| group.kill());
 }
 
 /// Kills the command's process group when dropped, unless it was released first.
 struct ProcessGroup(Option<u32>);
 
 impl ProcessGroup {
-    fn track(leader: Option<u32>) -> Self {
-        if let (Some(leader), Ok(mut running)) = (leader, RUNNING.lock()) {
-            running.push(leader);
+    fn track(shell: &tokio::process::Child) -> std::io::Result<Self> {
+        let Some(leader) = shell.id() else {
+            return Ok(Self(None));
+        };
+        let group = Group::new(shell, leader)?;
+        if let Ok(mut running) = RUNNING.lock() {
+            running.push((leader, group));
         }
-        Self(leader)
+        Ok(Self(Some(leader)))
     }
 
-    fn untrack(&mut self) -> Option<u32> {
+    fn untrack(&mut self) -> Option<Group> {
         let leader = self.0.take()?;
-        if let Ok(mut running) = RUNNING.lock() {
-            running.retain(|other| *other != leader);
-        }
-        Some(leader)
+        let mut running = RUNNING.lock().ok()?;
+        let index = running.iter().position(|(other, _)| *other == leader)?;
+        Some(running.swap_remove(index).1)
     }
 
     /// The shell exited by itself. Leave anything it started in the background alone.
@@ -282,29 +288,174 @@ impl ProcessGroup {
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        if let Some(leader) = self.untrack() {
-            kill_group(leader);
+        if let Some(group) = self.untrack() {
+            group.kill();
         }
     }
 }
 
-fn kill_group(leader: u32) {
-    #[cfg(unix)]
-    if let Some(group) = i32::try_from(leader)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+#[cfg(unix)]
+struct Group(u32);
+
+#[cfg(unix)]
+impl Group {
+    fn new(_: &tokio::process::Child, leader: u32) -> std::io::Result<Self> {
+        Ok(Self(leader))
     }
-    // `/T` includes the processes the command started. It finds them through the shell, so this
-    // has to finish before `kill_on_drop` stops the shell itself.
-    #[cfg(windows)]
-    let _ = std::process::Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &leader.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+
+    fn kill(&self) {
+        if let Some(group) = i32::try_from(self.0)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+/// A job object holding the shell and everything it starts. `taskkill /T` is not enough: it
+/// follows parent process ids, and Git's `sh` starts programs from a short-lived fork, so their
+/// parent is already gone.
+///
+/// Closing the handle leaves the processes running, so a background process outlives a command
+/// that ended by itself.
+#[cfg(windows)]
+struct Group(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl Group {
+    /// Takes a shell that was created suspended, and starts it.
+    fn new(shell: &tokio::process::Child, leader: u32) -> std::io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+        let process = shell.raw_handle().unwrap_or(std::ptr::null_mut());
+        // SAFETY: both arguments may be null: default security and no name.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `job` is a valid handle that nothing else owns.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        // SAFETY: `job` is open, and `shell` keeps `process` open.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        resume(leader)?;
+        Ok(Self(job))
+    }
+
+    fn kill(&self) {
+        use std::os::windows::io::AsRawHandle as _;
+        // SAFETY: the job handle is open for as long as `self` lives.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0.as_raw_handle(), 1)
+        };
+    }
+}
+
+/// Start a process that was created suspended. Tokio does not expose the handle of its main
+/// thread, so this looks the thread up.
+#[cfg(windows)]
+fn resume(process: u32) -> std::io::Result<()> {
+    use std::io::Error;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: takes no pointers.
+    let threads = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if threads == INVALID_HANDLE_VALUE {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `threads` is a valid handle that nothing else owns.
+    let threads = unsafe { OwnedHandle::from_raw_handle(threads) };
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut resumed = false;
+    // SAFETY: the snapshot is open and `entry` has its size set, here and in `Thread32Next`.
+    let mut more = unsafe { Thread32First(threads.as_raw_handle(), &mut entry) };
+    while more != 0 {
+        if entry.th32OwnerProcessID == process {
+            // SAFETY: takes no pointers.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: `thread` is a valid handle that nothing else owns.
+            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+            // SAFETY: `thread` is open.
+            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                return Err(Error::last_os_error());
+            }
+            resumed = true;
+        }
+        // SAFETY: as for `Thread32First`.
+        more = unsafe { Thread32Next(threads.as_raw_handle(), &mut entry) };
+    }
+    if resumed {
+        Ok(())
+    } else {
+        Err(Error::other("the new shell has no thread to start"))
+    }
+}
+
+/// These need Git for Windows' `sh` on `PATH`.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// Appends to `ticks` for 30 seconds from a nested shell, which `taskkill /T` misses.
+    const NESTED: &str =
+        "sh -c 'for i in $(seq 300); do echo x >> ticks; sleep 0.1; done'; echo done";
+
+    async fn is_ticking(dir: &Path) -> bool {
+        let size = || std::fs::metadata(dir.join("ticks")).map_or(0, |meta| meta.len());
+        let before = size();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        size() > before
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_nested_processes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let done = run(NESTED, dir.path(), Duration::from_secs(5))
+            .await
+            .expect("run");
+        assert!(done.timed_out);
+        assert!(dir.path().join("ticks").exists(), "the command started");
+        assert!(!is_ticking(dir.path()).await);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_command_kills_nested_processes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let task = tokio::spawn(async move { run(NESTED, &root, Duration::from_secs(60)).await });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(is_ticking(dir.path()).await, "the command started");
+        task.abort();
+        assert!(task.await.is_err_and(|err| err.is_cancelled()));
+        assert!(!is_ticking(dir.path()).await);
+    }
+
+    #[tokio::test]
+    async fn background_process_outlives_a_command_that_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let command =
+            "(for i in $(seq 60); do echo x >> ticks; sleep 0.1; done) & echo out; exit 3";
+        let done = run(command, dir.path(), Duration::from_secs(20))
+            .await
+            .expect("run");
+        assert_eq!(done.exit_code, Some(3));
+        assert!(done.text.starts_with("out\n"), "{done:?}");
+        assert!(is_ticking(dir.path()).await);
+    }
 }
 
 #[cfg(all(test, unix))]
