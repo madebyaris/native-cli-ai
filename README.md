@@ -291,7 +291,7 @@ Clients get streamed replies, tool cards with file locations, approvals, plans, 
 
 The built-in tools cover file editing, search, diffs, patches, shell, web access, `ask_question`, and `spawn_subagent`. MCP tools load dynamically from your config. See [Tools](docs/documentation/tools.md) for parameters.
 
-- **Search:** `search_code` returns structured matches, and `query_symbols` does literal Rust symbol lookup.
+- **Search:** `search_code` returns matches grouped by file, and `query_symbols` does literal Rust symbol lookup.
 - **Edits:** `edit_file` and `apply_patch` fail loudly on ambiguous matches. `replace_match` edits one search result by path, line, and column.
 - **Read before edit:** existing files must be read in the session before they're changed.
 

@@ -14,12 +14,13 @@
 
 use crate::model_limits::ModelLimits;
 use nca_common::config::{NcaConfig, ProviderCompatibility, ProviderKind};
+use nca_core::provider::SendRequest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const HTTP_TIMEOUT_SECS: u64 = 12;
@@ -71,15 +72,16 @@ fn anthropic_catalog_cache() -> &'static Mutex<Option<AnthropicCatalogEntry>> {
 
 // --- OpenAI ---
 
+const MAX_OPENAI_CATALOG_CACHE_ENTRIES: usize = 32;
+
 struct OpenAiCatalogEntry {
-    cache_key: String,
     fetched_at: Instant,
     value: Arc<serde_json::Value>,
 }
 
-fn openai_catalog_cache() -> &'static Mutex<Option<OpenAiCatalogEntry>> {
-    static CELL: OnceLock<Mutex<Option<OpenAiCatalogEntry>>> = OnceLock::new();
-    CELL.get_or_init(|| Mutex::new(None))
+fn openai_catalog_cache() -> &'static Mutex<BTreeMap<String, OpenAiCatalogEntry>> {
+    static CELL: OnceLock<Mutex<BTreeMap<String, OpenAiCatalogEntry>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 pub async fn resolve_model_limits(config: &NcaConfig, model: &str) -> ModelLimits {
@@ -283,15 +285,27 @@ fn write_disk_cache(path: &Path, key: &str, limits: &ModelLimits) {
     }
 }
 
-fn http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
-        .user_agent(concat!(
-            "nca/",
-            env!("CARGO_PKG_VERSION"),
-            " (context-window lookup)"
-        ))
-        .build()
+/// The shared HTTP client with the time limit and User-Agent used for model lookups.
+struct LookupClient(reqwest::Client);
+
+impl LookupClient {
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        self.0
+            .get(url)
+            .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!(
+                    "nca/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (context-window lookup)"
+                ),
+            )
+    }
+}
+
+fn http_client() -> Result<LookupClient, nca_core::provider::ProviderError> {
+    nca_core::provider::shared_client().map(LookupClient)
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,7 +320,7 @@ struct OpenRouterModel {
 }
 
 async fn fetch_openrouter_context(
-    client: &reqwest::Client,
+    client: &LookupClient,
     url: &str,
     model: &str,
     api_key: Option<&str>,
@@ -329,7 +343,7 @@ async fn fetch_openrouter_context(
     if let Some(k) = api_key.filter(|s| !s.is_empty()) {
         req = req.bearer_auth(k);
     }
-    let resp = req.send().await.ok()?;
+    let resp = req.send_trusted().await.ok()?;
     if !resp.status().is_success() {
         tracing::debug!(status = %resp.status(), url = %url, "openrouter models request failed");
         return None;
@@ -381,7 +395,7 @@ struct AnthropicModel {
 }
 
 async fn fetch_anthropic_context(
-    client: &reqwest::Client,
+    client: &LookupClient,
     base: &str,
     api_key: &str,
     model: &str,
@@ -415,7 +429,7 @@ async fn fetch_anthropic_context(
             .get(&url)
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
-            .send()
+            .send_trusted()
             .await
             .ok()?;
 
@@ -484,43 +498,102 @@ fn openai_context_from_catalog(value: &serde_json::Value, model: &str) -> Option
         })
 }
 
-async fn fetch_openai_context(
-    client: &reqwest::Client,
+type CatalogFetchLock = Arc<tokio::sync::Mutex<Option<Instant>>>;
+type WeakCatalogFetchLock = Weak<tokio::sync::Mutex<Option<Instant>>>;
+
+/// One lock per catalog cache key, so simultaneous lookups for the same endpoint share one
+/// request without blocking unrelated providers. Weak entries are pruned once no lookup is using
+/// them so idle keys do not accumulate over the lifetime of a long-running process.
+fn openai_catalog_lock(cache_key: &str) -> CatalogFetchLock {
+    static CELL: OnceLock<Mutex<BTreeMap<String, WeakCatalogFetchLock>>> = OnceLock::new();
+    let locks = CELL.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let Ok(mut guard) = locks.lock() else {
+        return Arc::new(tokio::sync::Mutex::new(None));
+    };
+    guard.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(existing) = guard.get(cache_key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(None));
+    guard.insert(cache_key.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
+async fn openai_catalog(
+    client: &LookupClient,
     base: &str,
     api_key: &str,
-    model: &str,
-) -> Option<usize> {
-    let ttl = catalog_cache_ttl();
+) -> Option<Arc<serde_json::Value>> {
+    let asked = Instant::now();
     let cache_key = format!("openai|{}|{:x}", base, api_key_tag(api_key));
+    let lock = openai_catalog_lock(&cache_key);
+    let mut last_failure = lock.lock().await;
+    let ttl = catalog_cache_ttl();
     {
-        let guard = openai_catalog_cache().lock().ok()?;
-        if let Some(entry) = guard.as_ref()
-            && entry.cache_key == cache_key
-            && !cache_stale(entry.fetched_at, ttl)
-        {
+        let mut guard = openai_catalog_cache().lock().ok()?;
+        guard.retain(|_, entry| !cache_stale(entry.fetched_at, ttl));
+        if let Some(entry) = guard.get(&cache_key) {
             tracing::debug!("openai models catalog cache hit");
-            return openai_context_from_catalog(entry.value.as_ref(), model);
+            return Some(Arc::clone(&entry.value));
         }
     }
+    if last_failure.is_some_and(|ended| ended >= asked) {
+        return None;
+    }
+    let Some(value) = request_openai_catalog(client, base, api_key).await else {
+        *last_failure = Some(Instant::now());
+        return None;
+    };
+    let value = Arc::new(value);
+    if let Ok(mut guard) = openai_catalog_cache().lock() {
+        guard.retain(|_, entry| !cache_stale(entry.fetched_at, ttl));
+        if !guard.contains_key(&cache_key)
+            && guard.len() >= MAX_OPENAI_CATALOG_CACHE_ENTRIES
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            cache_key,
+            OpenAiCatalogEntry {
+                fetched_at: Instant::now(),
+                value: Arc::clone(&value),
+            },
+        );
+    }
+    Some(value)
+}
 
+async fn request_openai_catalog(
+    client: &LookupClient,
+    base: &str,
+    api_key: &str,
+) -> Option<serde_json::Value> {
     let url = format!("{base}/v1/models");
-    let resp = client.get(&url).bearer_auth(api_key).send().await.ok()?;
+    let resp = client
+        .get(&url)
+        .bearer_auth(api_key)
+        .send_trusted()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         tracing::debug!(status = %resp.status(), url = %url, "openai models request failed");
         return None;
     }
-    let v: serde_json::Value = resp.json().await.ok()?;
-    let value = Arc::new(v);
-    {
-        if let Ok(mut guard) = openai_catalog_cache().lock() {
-            *guard = Some(OpenAiCatalogEntry {
-                cache_key,
-                fetched_at: Instant::now(),
-                value: Arc::clone(&value),
-            });
-        }
-    }
-    openai_context_from_catalog(value.as_ref(), model)
+    resp.json().await.ok()
+}
+
+async fn fetch_openai_context(
+    client: &LookupClient,
+    base: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<usize> {
+    let catalog = openai_catalog(client, base, api_key).await?;
+    openai_context_from_catalog(&catalog, model)
 }
 
 /// One provider's model ids, stored so a new process can list them at once.
@@ -690,7 +763,7 @@ pub async fn fetch_provider_models_detailed(
         .collect()
 }
 
-async fn fetch_commandcode_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_commandcode_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let url =
         nca_core::provider::commandcode::models_endpoint(&config.provider.commandcode.base_url);
     let mut req = client.get(&url);
@@ -699,7 +772,7 @@ async fn fetch_commandcode_model_ids(client: &reqwest::Client, config: &NcaConfi
     {
         req = req.bearer_auth(key);
     }
-    let resp = match req.send().await {
+    let resp = match req.send_trusted().await {
         Ok(r) if r.status().is_success() => r,
         _ => return Vec::new(),
     };
@@ -719,7 +792,7 @@ async fn fetch_commandcode_model_ids(client: &reqwest::Client, config: &NcaConfi
     ids
 }
 
-async fn fetch_custom_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_custom_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let key = match config.provider.custom.resolve_api_key() {
         Some(k) => k,
         None => return Vec::new(),
@@ -743,7 +816,7 @@ async fn fetch_custom_model_ids(client: &reqwest::Client, config: &NcaConfig) ->
     }
 }
 
-async fn fetch_alibaba_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_alibaba_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let fallback = vec![
         "qwen2.5-coder-32b-instruct".into(),
         "qwen2.5-coder-14b-instruct".into(),
@@ -764,7 +837,7 @@ async fn fetch_alibaba_model_ids(client: &reqwest::Client, config: &NcaConfig) -
     if models.is_empty() { fallback } else { models }
 }
 
-async fn fetch_openrouter_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_openrouter_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let base = config.provider.openrouter.base_url.trim_end_matches('/');
     let url = format!("{base}/v1/models");
     let key = config.provider.openrouter.resolve_api_key();
@@ -787,7 +860,7 @@ async fn fetch_openrouter_model_ids(client: &reqwest::Client, config: &NcaConfig
     if let Some(k) = key.as_deref().filter(|s| !s.is_empty()) {
         req = req.bearer_auth(k);
     }
-    let resp = match req.send().await {
+    let resp = match req.send_trusted().await {
         Ok(r) if r.status().is_success() => r,
         _ => return Vec::new(),
     };
@@ -810,7 +883,7 @@ async fn fetch_openrouter_model_ids(client: &reqwest::Client, config: &NcaConfig
     ids
 }
 
-async fn fetch_anthropic_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
+async fn fetch_anthropic_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
     let key = match config.provider.anthropic.resolve_api_key() {
         Some(k) => k,
         None => return Vec::new(),
@@ -844,7 +917,7 @@ async fn fetch_anthropic_model_ids(client: &reqwest::Client, config: &NcaConfig)
             .get(&url)
             .header("x-api-key", &key)
             .header("anthropic-version", "2023-06-01")
-            .send()
+            .send_trusted()
             .await
         {
             Ok(r) if r.status().is_success() => r,
@@ -914,46 +987,15 @@ fn chat_model_ids(catalog: &serde_json::Value) -> Vec<String> {
     ids
 }
 
-async fn fetch_openai_model_ids(client: &reqwest::Client, config: &NcaConfig) -> Vec<String> {
-    let key = match config.provider.openai.resolve_api_key() {
-        Some(k) => k,
-        None => return Vec::new(),
+async fn fetch_openai_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
+    let Some(key) = config.provider.openai.resolve_api_key() else {
+        return Vec::new();
     };
     let base = config.provider.openai.base_url.trim_end_matches('/');
-    let ttl = catalog_cache_ttl();
-    let cache_key = format!("openai|{}|{:x}", base, api_key_tag(&key));
-
-    {
-        let guard = openai_catalog_cache().lock().ok();
-        if let Some(Some(entry)) = guard.as_ref().map(|g| g.as_ref())
-            && entry.cache_key == cache_key
-            && !cache_stale(entry.fetched_at, ttl)
-        {
-            return chat_model_ids(entry.value.as_ref());
-        }
-    }
-
-    let url = format!("{base}/v1/models");
-    let resp = match client.get(&url).bearer_auth(&key).send().await {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
-    };
-    let v: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let value = Arc::new(v);
-    let ids = chat_model_ids(value.as_ref());
-    {
-        if let Ok(mut guard) = openai_catalog_cache().lock() {
-            *guard = Some(OpenAiCatalogEntry {
-                cache_key,
-                fetched_at: Instant::now(),
-                value,
-            });
-        }
-    }
-    ids
+    openai_catalog(client, base, &key)
+        .await
+        .map(|catalog| chat_model_ids(&catalog))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1062,6 +1104,110 @@ mod disk_cache_tests {
         // Nothing listens on port 9, so a network call would fall back to the static table.
         let limits = resolve_model_limits_in(&config, "test-model", Some(&path)).await;
         assert_eq!(limits.context_window, 777_000);
+    }
+
+    /// Serves every request with `status` and `body` after `delay`, and counts the requests.
+    async fn model_list_server(
+        status: &'static str,
+        body: &'static str,
+        delay: Duration,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let _ = socket.read(&mut buffer).await;
+                    tokio::time::sleep(delay).await;
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        (base, requests)
+    }
+
+    #[tokio::test]
+    async fn simultaneous_lookups_share_one_model_list_request() {
+        let client = http_client().expect("client");
+        for (status, body, found) in [
+            (
+                "200 OK",
+                r#"{"data":[{"id":"m","context_length":1000}]}"#,
+                true,
+            ),
+            ("500 Internal Server Error", "", false),
+        ] {
+            let (base, requests) = model_list_server(status, body, Duration::from_millis(50)).await;
+            let (first, second) = tokio::join!(
+                openai_catalog(&client, &base, "k"),
+                openai_catalog(&client, &base, "k")
+            );
+            assert_eq!((first.is_some(), second.is_some()), (found, found));
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn lookups_for_different_endpoints_do_not_block_each_other() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let client = http_client().expect("client");
+        let body = r#"{"data":[{"id":"m","context_length":1000}]}"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let slow_base = format!("http://{}", listener.local_addr().expect("address"));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+
+        let (fast_base, _) = model_list_server("200 OK", body, Duration::ZERO).await;
+
+        let slow = tokio::spawn({
+            let client = http_client().expect("client");
+            async move { openai_catalog(&client, &slow_base, "k").await }
+        });
+        entered_rx.await.expect("slow request started");
+        let fast = tokio::time::timeout(
+            Duration::from_secs(5),
+            openai_catalog(&client, &fast_base, "k"),
+        )
+        .await
+        .expect("fast endpoint blocked on unrelated slow lookup");
+        assert!(fast.is_some());
+        let _ = release_tx.send(());
+        assert!(slow.await.expect("join").is_some());
     }
 
     #[test]

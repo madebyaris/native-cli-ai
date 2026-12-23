@@ -361,9 +361,12 @@ dropped.
    needs them, and drop connections on eviction.
 8. **No history clone per turn.** Verify `run_turn` does not clone `messages`
    on the hot path. `snapshot()` clones, so it must not be called per token.
-9. **Release profile stays `opt-level = 3`, thin LTO, strip, panic=abort.**
-   Do not add `opt-level = "z"`; it trades speed for a smaller binary that is
-   already 11 MB and not the RAM bottleneck.
+9. **Release profile uses `opt-level = "s"`, `lto = "fat"`, strip, panic=abort.**
+   Initially kept at `opt-level = 3` / thin LTO, but Linux `smaps` profiling later
+   showed the mapped binary itself accounted for 80% of idle RSS (11.0 MB of
+   13.7 MB). Switching to `opt-level = "s"` + `lto = "fat"` cuts 1-chat RSS by
+   2.2 MB on Linux (1.1 MB on macOS) while keeping streaming CPU flat on macOS
+   and within 15 ms per 20,000 chunks on Linux (see `docs/plans/acp-performance.md`).
 10. **No new runtime.** Use the existing tokio runtime. The ACP SDK's stdio
     transport uses one blocking reader thread, not a second executor.
 

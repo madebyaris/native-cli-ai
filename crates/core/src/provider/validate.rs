@@ -14,6 +14,10 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 
+use super::SendRequest;
+
+const VALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Validate an API key by making a lightweight request to the provider.
 ///
 /// - OpenAI / OpenRouter: `GET /v1/models`
@@ -24,12 +28,9 @@ pub async fn validate_api_key(
     base_url: &str,
     compatibility: Option<ProviderCompatibility>,
 ) -> ValidationResult {
-    let client = match super::client_builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return ValidationResult::NetworkError(format!("failed to build client: {e}")),
+    let client = match super::shared_client() {
+        Ok(client) => client,
+        Err(err) => return ValidationResult::NetworkError(err.to_string()),
     };
 
     let result = match provider {
@@ -37,16 +38,18 @@ pub async fn validate_api_key(
             let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
             client
                 .get(&url)
+                .timeout(VALIDATION_TIMEOUT)
                 .header("Authorization", format!("Bearer {api_key}"))
-                .send()
+                .send_trusted()
                 .await
         }
         ProviderKind::CommandCode => {
             let url = super::commandcode::models_endpoint(base_url);
             client
                 .get(&url)
+                .timeout(VALIDATION_TIMEOUT)
                 .header("Authorization", format!("Bearer {api_key}"))
-                .send()
+                .send_trusted()
                 .await
         }
         ProviderKind::Alibaba => {
@@ -58,8 +61,9 @@ pub async fn validate_api_key(
             };
             client
                 .get(&url)
+                .timeout(VALIDATION_TIMEOUT)
                 .header("Authorization", format!("Bearer {api_key}"))
-                .send()
+                .send_trusted()
                 .await
         }
         ProviderKind::Anthropic | ProviderKind::MiniMax => {
@@ -69,11 +73,12 @@ pub async fn validate_api_key(
             let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
             client
                 .post(&url)
+                .timeout(VALIDATION_TIMEOUT)
                 .header("x-api-key", api_key)
                 .header("anthropic-version", "2023-06-01")
                 .header("content-type", "application/json")
                 .body(r#"{"max_tokens":1,"messages":[]}"#)
-                .send()
+                .send_trusted()
                 .await
         }
         ProviderKind::Custom => match compatibility.unwrap_or(ProviderCompatibility::OpenAi) {
@@ -81,20 +86,22 @@ pub async fn validate_api_key(
                 let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
                 client
                     .get(&url)
+                    .timeout(VALIDATION_TIMEOUT)
                     .header("Authorization", format!("Bearer {api_key}"))
-                    .send()
+                    .send_trusted()
                     .await
             }
             ProviderCompatibility::Anthropic => {
                 let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
                 client
                     .post(&url)
+                    .timeout(VALIDATION_TIMEOUT)
                     .header("Authorization", format!("Bearer {api_key}"))
                     .header("x-api-key", api_key)
                     .header("anthropic-version", "2023-06-01")
                     .header("content-type", "application/json")
                     .body(r#"{"max_tokens":1,"messages":[]}"#)
-                    .send()
+                    .send_trusted()
                     .await
             }
         },

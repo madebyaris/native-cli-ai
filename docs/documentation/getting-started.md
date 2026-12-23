@@ -32,7 +32,7 @@ cargo build --release
 cp target/release/nca /usr/local/bin/
 ```
 
-The release profile is optimized for size and speed (`opt-level = 3`, `lto = "thin"`, `strip = true`).
+The release profile is optimized for size, which also lowers memory use (`opt-level = "s"`, `lto = "fat"`, `strip = true`).
 
 ### Verify Installation
 

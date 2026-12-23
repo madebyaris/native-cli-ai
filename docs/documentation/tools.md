@@ -11,7 +11,7 @@ These tools are always available, including in [safe mode](./permissions.md).
 | Tool | Description |
 |------|-------------|
 | `read_file` | Read the contents of a file |
-| `search_code` | Search code using ripgrep with structured JSON output |
+| `search_code` | Search code using ripgrep, with matches grouped by file |
 | `list_directory` | List files and directories at a path |
 | `git_status` | Show `git status` for the workspace |
 | `git_diff` | Show `git diff` (staged or unstaged) |
@@ -38,7 +38,7 @@ Available in standard mode. Requires appropriate [permissions](./permissions.md)
 
 | Tool | Description |
 |------|-------------|
-| `execute_bash` | Execute a shell command in the workspace (PTY-backed) |
+| `execute_bash` | Execute a shell command in the workspace |
 | `run_validation` | Run an allowlisted build/test/lint command |
 
 ### Intelligence Tools
@@ -73,7 +73,7 @@ Read the contents of a file in the workspace.
 
 ### `search_code`
 
-Search code using ripgrep and return structured match results.
+Search code using ripgrep and return matches grouped by file.
 
 **Parameters:**
 - `pattern` (string, required) — Search pattern (regex by default)
@@ -84,9 +84,11 @@ Search code using ripgrep and return structured match results.
 - `word` (bool, optional) — Match whole words only
 - `context_before` (int, optional) — Lines of context before match
 - `context_after` (int, optional) — Lines of context after match
-- `max_results` (int, optional) — Maximum number of results
+- `max_results` (int, optional, default: 100) — Maximum number of matches
 
-**Behavior:** Invokes `rg` with JSON output. Search root is validated to stay within the workspace.
+**Output:** each file path is followed by `line:column: text` for a match and `line- text` for context. Several matches on one line are listed as `line:column,column: text`. Lines over 300 characters are cut around the match. When there are more matches than `max_results`, the last line says how many.
+
+**Behavior:** Invokes `rg`. Search root is validated to stay within the workspace.
 
 ---
 
@@ -264,9 +266,11 @@ Execute a shell command in the workspace.
 
 **Parameters:**
 - `command` (string, required) — The shell command to run
-- `timeout_secs` (int, optional, default: 30) — Command timeout in seconds
+- `timeout_secs` (int, optional, default: 120) — Command timeout in seconds
 
-**Behavior:** Runs in a PTY (pseudo-terminal) for full interactive command support. Returns stdout content or status message. Exit code 0 = success.
+**Behavior:** Runs `sh -lc` in its own process group with no input. A failed command returns its exit status and its output. On a timeout or a cancelled turn, the command and the processes it started are killed. A process left in the background with `&` keeps running after the command ends.
+
+Output over 8,000 characters is shortened to its start and end. The captured output is saved to an `nca-output-*.log` file in the system temporary folder, and the result names that file so the model can search it. nca captures the first and last megabyte of each output stream, and each time it saves a file it removes those older than a day. The same limit applies to `run_validation`.
 
 In safe mode, `execute_bash` is added to the deny list automatically.
 

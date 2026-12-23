@@ -1,5 +1,4 @@
 use nca_common::tool::{ToolCall, ToolDefinition, ToolResult};
-use tokio::time::{Duration, timeout};
 
 use super::ToolExecutor;
 
@@ -29,7 +28,7 @@ impl ToolExecutor for BashTool {
                     },
                     "timeout_secs": {
                         "type": "integer",
-                        "description": "Timeout in seconds (default: 30)"
+                        "description": "Timeout in seconds (default: 120)"
                     }
                 },
                 "required": ["command"]
@@ -39,49 +38,12 @@ impl ToolExecutor for BashTool {
 
     async fn execute(&self, call: &ToolCall) -> ToolResult {
         let command = call.input["command"].as_str().unwrap_or("");
-        let timeout_secs = call.input["timeout_secs"].as_u64().unwrap_or(30);
+        let timeout_secs = call.input["timeout_secs"].as_u64().unwrap_or(120);
 
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-lc")
-            .arg(command)
-            .current_dir(&self.workspace_root)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+        super::shell::run_tool(&call.id, command, &self.workspace_root, timeout_secs).await
+    }
 
-        let output = match timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                return ToolResult {
-                    call_id: call.id.clone(),
-                    success: false,
-                    output: String::new(),
-                    error: Some(format!("Failed to execute bash command: {e}")),
-                };
-            }
-            Err(_) => {
-                return ToolResult {
-                    call_id: call.id.clone(),
-                    success: false,
-                    output: String::new(),
-                    error: Some(format!("Command timed out after {timeout_secs}s")),
-                };
-            }
-        };
-
-        let mut text = String::new();
-        text.push_str(&String::from_utf8_lossy(&output.stdout));
-        if !output.stderr.is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
-        }
-
-        ToolResult {
-            call_id: call.id.clone(),
-            success: output.status.success(),
-            output: text,
-            error: None,
-        }
+    fn stops_on_cancel(&self) -> bool {
+        true
     }
 }

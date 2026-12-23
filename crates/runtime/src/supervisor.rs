@@ -732,11 +732,11 @@ impl Supervisor {
     }
 
     pub async fn save(&self) -> Result<(), String> {
-        let mut session = self.current_session_state(Utc::now());
+        let mut session = self.current_session_state(Utc::now(), self.agent.messages.clone());
         // Children record themselves on this session's file while it runs. Saving our
         // in-memory list would drop them, so keep whatever is already on disk too.
-        if let Ok(existing) = self.session_store.load(&self.session_id).await {
-            for child in existing.meta.child_session_ids {
+        if let Ok(existing) = self.session_store.child_session_ids(&self.session_id).await {
+            for child in existing {
                 if !session.meta.child_session_ids.contains(&child) {
                     session.meta.child_session_ids.push(child);
                 }
@@ -761,7 +761,11 @@ impl Supervisor {
             .map_err(|e| e.to_string())
     }
 
-    fn current_session_state(&self, updated_at: chrono::DateTime<Utc>) -> SessionState {
+    fn current_session_state(
+        &self,
+        updated_at: chrono::DateTime<Utc>,
+        messages: Vec<nca_common::message::Message>,
+    ) -> SessionState {
         SessionState {
             meta: SessionMeta {
                 id: self.session_id.clone(),
@@ -783,7 +787,7 @@ impl Supervisor {
                 title: self.title.clone(),
                 orchestration: self.orchestration.clone(),
             },
-            messages: self.agent.messages.clone(),
+            messages,
             total_input_tokens: self.agent.cost_tracker.input_tokens,
             total_output_tokens: self.agent.cost_tracker.output_tokens,
             estimated_cost_usd: self.agent.cost_tracker.estimated_cost_usd(),
@@ -792,7 +796,9 @@ impl Supervisor {
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
-        self.current_session_state(Utc::now()).snapshot()
+        // A snapshot carries no messages, so do not copy the conversation for it.
+        self.current_session_state(Utc::now(), Vec::new())
+            .snapshot()
     }
 
     /// Current session todos (clone for UI seeding).
@@ -1412,21 +1418,27 @@ fn permission_mode_label(mode: PermissionMode) -> String {
     .to_string()
 }
 
+/// The checked out branch, or `None` outside a repository or on a detached `HEAD`.
+///
+/// This runs on every turn, so it reads `.git` directly instead of starting `git`.
 fn detect_git_branch(workspace: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(workspace)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if branch.is_empty() || branch == "HEAD" {
-        None
+    let dot_git = workspace
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|path| path.exists())?;
+    // In a linked worktree or submodule, `.git` is a file that names the real directory.
+    let git_dir = if dot_git.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        dot_git.parent()?.join(text.strip_prefix("gitdir:")?.trim())
     } else {
-        Some(branch)
-    }
+        dot_git
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        // Repositories with the reftable format keep a placeholder in this file.
+        .filter(|branch| *branch != ".invalid")
+        .map(str::to_string)
 }
 
 /// Query the current state of a session from its store.
@@ -2475,6 +2487,33 @@ mod state_root_tests {
         .await
         .expect("create supervisor");
         assert_eq!(sup.state_root, root);
+    }
+
+    #[test]
+    fn git_branch_is_read_from_a_repository_or_a_linked_worktree() {
+        let dir = tempfile::tempdir().expect("dir");
+        let repo = dir.path().join("repo");
+        let nested = repo.join("src/deep");
+        std::fs::create_dir_all(&nested).expect("nested");
+        assert_eq!(detect_git_branch(&nested), None);
+
+        let linked_git = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&linked_git).expect("git dirs");
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/one\n").expect("HEAD");
+        assert_eq!(detect_git_branch(&nested).as_deref(), Some("feat/one"));
+
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).expect("worktree");
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", linked_git.display()),
+        )
+        .expect(".git file");
+        std::fs::write(linked_git.join("HEAD"), "ref: refs/heads/two\n").expect("HEAD");
+        assert_eq!(detect_git_branch(&worktree).as_deref(), Some("two"));
+
+        std::fs::write(linked_git.join("HEAD"), "534f3e2\n").expect("HEAD");
+        assert_eq!(detect_git_branch(&worktree), None);
     }
 
     #[tokio::test]

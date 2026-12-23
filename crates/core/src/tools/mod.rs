@@ -23,6 +23,7 @@ pub mod run_validation;
 #[cfg(target_os = "macos")]
 pub mod screen_record;
 pub mod search;
+pub mod shell;
 pub mod show_image;
 pub mod skill_hints;
 pub mod spawn_subagent;
@@ -50,7 +51,8 @@ pub const MAX_TOOL_ERROR_CHARS: usize = 4_000;
 
 /// Registry of available tools the agent can invoke.
 pub struct ToolRegistry {
-    tools: Vec<Box<dyn ToolExecutor>>,
+    /// Each tool with its name, so a call does not build every definition to find its tool.
+    tools: Vec<(String, Box<dyn ToolExecutor>)>,
 }
 
 impl ToolRegistry {
@@ -59,7 +61,7 @@ impl ToolRegistry {
     }
 
     pub fn register(&mut self, tool: Box<dyn ToolExecutor>) {
-        self.tools.push(tool);
+        self.tools.push((tool.definition().name, tool));
     }
 
     pub fn with_default_readonly_tools(
@@ -159,16 +161,17 @@ impl ToolRegistry {
     }
 
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.tools.iter().map(|t| t.definition()).collect()
+        self.tools
+            .iter()
+            .map(|(_, tool)| tool.definition())
+            .collect()
     }
 
     /// Run the named tool. Its output and error are capped at
     /// `MAX_TOOL_OUTPUT_CHARS` and `MAX_TOOL_ERROR_CHARS`.
     pub async fn execute(&self, call: &ToolCall) -> ToolResult {
-        for tool in &self.tools {
-            if tool.definition().name == call.name {
-                return cap_result(tool.execute(call).await);
-            }
+        if let Some(tool) = self.find(&call.name) {
+            return cap_result(tool.execute(call).await);
         }
 
         ToolResult {
@@ -177,6 +180,18 @@ impl ToolRegistry {
             output: String::new(),
             error: Some(format!("Unknown tool: {}", call.name)),
         }
+    }
+
+    fn find(&self, name: &str) -> Option<&dyn ToolExecutor> {
+        self.tools
+            .iter()
+            .find(|(tool_name, _)| tool_name == name)
+            .map(|(_, tool)| tool.as_ref())
+    }
+
+    /// Whether a cancelled run may abandon the named tool part-way.
+    pub fn stops_on_cancel(&self, name: &str) -> bool {
+        self.find(name).is_some_and(ToolExecutor::stops_on_cancel)
     }
 }
 
@@ -191,6 +206,12 @@ impl Default for ToolRegistry {
 pub trait ToolExecutor: Send + Sync {
     fn definition(&self) -> ToolDefinition;
     async fn execute(&self, call: &ToolCall) -> ToolResult;
+
+    /// Whether a cancelled run may drop this tool's future part-way. Only for tools that leave
+    /// nothing half-written, such as a search, or that clean up after themselves.
+    fn stops_on_cancel(&self) -> bool {
+        false
+    }
 }
 
 fn cap_result(mut result: ToolResult) -> ToolResult {
@@ -205,6 +226,17 @@ fn cap_result(mut result: ToolResult) -> ToolResult {
 /// the first 75% and the last 25% of the budget and notes what was cut.
 /// Cuts land on char boundaries.
 pub(crate) fn cap_text(text: String, max: usize) -> String {
+    cut_middle(text, max, 75, |omitted| omission_marker(omitted, max))
+}
+
+/// Bound `text` to `max` characters by cutting its middle. `head_percent` of what is left comes
+/// from the start. `marker` renders the note that replaces the cut part.
+pub(crate) fn cut_middle(
+    text: String,
+    max: usize,
+    head_percent: usize,
+    marker: impl Fn(usize) -> String,
+) -> String {
     // Bytes bound chars, so short text skips the char scan.
     if text.len() <= max {
         return text;
@@ -215,9 +247,8 @@ pub(crate) fn cap_text(text: String, max: usize) -> String {
     }
 
     // Reserve room for the marker, sized for the largest possible omitted count.
-    let marker_len = omission_marker(total, max).chars().count();
-    let keep = max.saturating_sub(marker_len);
-    let head_chars = keep * 3 / 4;
+    let keep = max.saturating_sub(marker(total).chars().count());
+    let head_chars = keep * head_percent / 100;
     let tail_chars = keep - head_chars;
     let omitted = total - head_chars - tail_chars;
 
@@ -234,7 +265,7 @@ pub(crate) fn cap_text(text: String, max: usize) -> String {
             .map_or(0, |(index, _)| index),
     };
 
-    let marker = omission_marker(omitted, max);
+    let marker = marker(omitted);
     let mut capped = String::with_capacity(head_end + marker.len() + (text.len() - tail_start));
     capped.push_str(&text[..head_end]);
     capped.push_str(&marker);

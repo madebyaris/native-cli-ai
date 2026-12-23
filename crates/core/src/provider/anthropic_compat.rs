@@ -7,6 +7,7 @@ use nca_common::tool::ToolDefinition;
 use serde_json::{Value, json};
 
 use super::openai_compat::{error_chain, tool_call_chunk};
+use super::sse::{ChunkSender, LineBuffer};
 use super::{ChatOptions, ProviderError, StreamChunk};
 
 pub fn anthropic_request_body(
@@ -203,7 +204,8 @@ pub fn spawn_anthropic_stream_with_meta(
     let mut byte_stream = response.bytes_stream();
 
     tokio::spawn(async move {
-        let mut buffer: Vec<u8> = Vec::new();
+        let mut tx = ChunkSender::new(tx);
+        let mut buffer = LineBuffer::default();
         let mut event_type = String::new();
         let mut tool_id = String::new();
         let mut tool_name = String::new();
@@ -213,30 +215,32 @@ pub fn spawn_anthropic_stream_with_meta(
         let mut cache_write_input_tokens: u64 = 0;
         let mut finish_reason: Option<String> = None;
 
-        while let Some(item) = byte_stream.next().await {
+        loop {
+            let item = tokio::select! {
+                item = byte_stream.next() => item,
+                () = tx.closed() => return,
+            };
+            let Some(item) = item else {
+                break;
+            };
             let chunk = match item {
                 Ok(chunk) => chunk,
                 Err(err) => {
                     // A half-received tool call is dropped so a broken stream never runs it.
-                    let _ = tx
-                        .send(StreamChunk::Failed(format!(
-                            "{provider_name} stream error: {}",
-                            error_chain(&err)
-                        )))
-                        .await;
-                    let _ = tx.send(StreamChunk::Done).await;
+                    tx.send(StreamChunk::Failed(format!(
+                        "{provider_name} stream error: {}",
+                        error_chain(&err)
+                    )))
+                    .await;
+                    tx.send(StreamChunk::Done).await;
                     return;
                 }
             };
 
-            buffer.extend_from_slice(&chunk);
+            buffer.push(&chunk);
 
-            // Split on the newline byte before decoding, so a multi-byte character that
-            // straddles two network chunks is decoded whole.
-            while let Some(nl) = buffer.iter().position(|&byte| byte == b'\n') {
-                let line_bytes: Vec<u8> = buffer.drain(..=nl).collect();
-                let raw = String::from_utf8_lossy(&line_bytes).into_owned();
-                let line = raw.trim_end_matches('\r').trim();
+            while let Some(line) = buffer.next_line() {
+                let line = line.as_ref();
 
                 if line.is_empty() {
                     event_type.clear();
@@ -267,12 +271,11 @@ pub fn spawn_anthropic_stream_with_meta(
                         let message = event["error"]["message"]
                             .as_str()
                             .map_or_else(|| event["error"].to_string(), str::to_string);
-                        let _ = tx
-                            .send(StreamChunk::Failed(format!(
-                                "{provider_name} stream error: {message}"
-                            )))
-                            .await;
-                        let _ = tx.send(StreamChunk::Done).await;
+                        tx.send(StreamChunk::Failed(format!(
+                            "{provider_name} stream error: {message}"
+                        )))
+                        .await;
+                        tx.send(StreamChunk::Done).await;
                         return;
                     }
                     "message_start" => {
@@ -298,9 +301,7 @@ pub fn spawn_anthropic_stream_with_meta(
                                 if let Some(text) = block["thinking"].as_str()
                                     && !text.is_empty()
                                 {
-                                    let _ = tx
-                                        .send(StreamChunk::ReasoningDelta(text.to_string()))
-                                        .await;
+                                    tx.reasoning(text).await;
                                 }
                             }
                             _ => {}
@@ -313,7 +314,7 @@ pub fn spawn_anthropic_stream_with_meta(
                                 if let Some(text) = delta["text"].as_str()
                                     && !text.is_empty()
                                 {
-                                    let _ = tx.send(StreamChunk::TextDelta(text.to_string())).await;
+                                    tx.text(text).await;
                                 }
                             }
                             // Thinking signatures (`signature_delta`) are not replayed, so skip them.
@@ -321,9 +322,7 @@ pub fn spawn_anthropic_stream_with_meta(
                                 if let Some(text) = delta["thinking"].as_str()
                                     && !text.is_empty()
                                 {
-                                    let _ = tx
-                                        .send(StreamChunk::ReasoningDelta(text.to_string()))
-                                        .await;
+                                    tx.reasoning(text).await;
                                 }
                             }
                             "input_json_delta" => {
@@ -336,7 +335,7 @@ pub fn spawn_anthropic_stream_with_meta(
                     }
                     "content_block_stop" => {
                         flush_anthropic_tool_call(
-                            &tx,
+                            &mut tx,
                             &mut tool_id,
                             &mut tool_name,
                             &mut tool_input,
@@ -353,14 +352,13 @@ pub fn spawn_anthropic_stream_with_meta(
 
                         let output_tokens = event["usage"]["output_tokens"].as_u64().unwrap_or(0);
                         if input_tokens > 0 || output_tokens > 0 {
-                            let _ = tx
-                                .send(StreamChunk::Usage {
-                                    input_tokens,
-                                    cached_input_tokens,
-                                    cache_write_input_tokens,
-                                    output_tokens,
-                                })
-                                .await;
+                            tx.send(StreamChunk::Usage {
+                                input_tokens,
+                                cached_input_tokens,
+                                cache_write_input_tokens,
+                                output_tokens,
+                            })
+                            .await;
                             input_tokens = 0;
                             cached_input_tokens = 0;
                             cache_write_input_tokens = 0;
@@ -369,22 +367,22 @@ pub fn spawn_anthropic_stream_with_meta(
                     _ => {}
                 }
             }
+            tx.flush().await;
         }
 
-        flush_anthropic_tool_call(&tx, &mut tool_id, &mut tool_name, &mut tool_input).await;
+        flush_anthropic_tool_call(&mut tx, &mut tool_id, &mut tool_name, &mut tool_input).await;
         if !dropped_params.is_empty() {
-            let _ = tx
-                .send(StreamChunk::UsageMeta {
-                    reasoning_tokens: 0,
-                    api_cost_usd: None,
-                    dropped_params,
-                })
-                .await;
+            tx.send(StreamChunk::UsageMeta {
+                reasoning_tokens: 0,
+                api_cost_usd: None,
+                dropped_params,
+            })
+            .await;
         }
         if let Some(reason) = finish_reason {
-            let _ = tx.send(StreamChunk::Finish { reason }).await;
+            tx.send(StreamChunk::Finish { reason }).await;
         }
-        let _ = tx.send(StreamChunk::Done).await;
+        tx.send(StreamChunk::Done).await;
     });
 
     rx
@@ -411,7 +409,7 @@ fn normalize_stop_reason(reason: &str) -> String {
 }
 
 async fn flush_anthropic_tool_call(
-    tx: &tokio::sync::mpsc::Sender<StreamChunk>,
+    tx: &mut ChunkSender,
     tool_id: &mut String,
     tool_name: &mut String,
     tool_input: &mut String,
@@ -423,7 +421,7 @@ async fn flush_anthropic_tool_call(
         return;
     }
 
-    let _ = tx.send(tool_call_chunk(id, name, raw_arguments)).await;
+    tx.send(tool_call_chunk(id, name, raw_arguments)).await;
 }
 
 fn tool_content_string(content: &MessageContent) -> String {
@@ -858,18 +856,18 @@ mod tests {
         ]))
         .await;
 
-        let reasoning: Vec<&str> = chunks
+        let reasoning: String = chunks
             .iter()
             .filter_map(|chunk| match chunk {
                 StreamChunk::ReasoningDelta(text) => Some(text.as_str()),
                 _ => None,
             })
             .collect();
-        assert_eq!(reasoning, ["Let me ", "think.", "Second block. "]);
-        assert_eq!(
-            chunk_kinds(&chunks),
-            ["reasoning", "reasoning", "reasoning", "text", "done"]
-        );
+        assert_eq!(reasoning, "Let me think.Second block. ");
+        // How many deltas arrive depends on how the network splits the body.
+        let mut kinds = chunk_kinds(&chunks);
+        kinds.dedup();
+        assert_eq!(kinds, ["reasoning", "text", "done"]);
     }
 
     #[tokio::test]

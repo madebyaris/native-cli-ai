@@ -31,7 +31,7 @@ impl ToolExecutor for RuntimeBashTool {
                     },
                     "timeout_secs": {
                         "type": "integer",
-                        "description": "Command timeout in seconds (default: 30)"
+                        "description": "Command timeout in seconds (default: 120)"
                     }
                 },
                 "required": ["command"]
@@ -41,25 +41,12 @@ impl ToolExecutor for RuntimeBashTool {
 
     async fn execute(&self, call: &ToolCall) -> ToolResult {
         let command = call.input["command"].as_str().unwrap_or("");
-        let timeout_secs = call.input["timeout_secs"].as_u64().unwrap_or(30);
+        let timeout_secs = call.input["timeout_secs"].as_u64().unwrap_or(120);
 
-        match self.pty.exec(command, timeout_secs).await {
-            Ok(out) => ToolResult {
-                call_id: call.id.clone(),
-                success: out.exit_code == 0,
-                output: if out.stdout.is_empty() {
-                    format!("Command exited with status {}", out.exit_code)
-                } else {
-                    out.stdout
-                },
-                error: None,
-            },
-            Err(err) => ToolResult {
-                call_id: call.id.clone(),
-                success: false,
-                output: String::new(),
-                error: Some(err.to_string()),
-            },
-        }
+        self.pty.exec(&call.id, command, timeout_secs).await
+    }
+
+    fn stops_on_cancel(&self) -> bool {
+        true
     }
 }

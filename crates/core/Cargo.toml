@@ -20,10 +20,21 @@ base64 = "0.22"
 scraper = "0.23"
 futures-util = "0.3"
 serde_yaml = "0.9.34"
-mcpr = "0.2.3"
 regex = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

@@ -5,12 +5,14 @@
 
 use nca_common::config::WebConfig;
 use nca_common::tool::{ToolCall, ToolDefinition, ToolResult};
+use reqwest::header::HeaderValue;
 use scraper::{ElementRef, Html, Selector};
 use std::fmt::Write as _;
 use std::time::Duration;
 
 use super::ToolExecutor;
 use super::mcp_http::McpHttpClient;
+use crate::provider::SendRequest;
 
 /// Search engines answer a client that identifies itself as a bot with a challenge page
 /// or unrelated results, so search requests present as a browser. `web.search_user_agent`
@@ -25,7 +27,6 @@ const MIN_RELEVANCE_TOKEN_CHARS: usize = 3;
 const PARALLEL_ENDPOINT: &str = "https://mcp.parallel.ai/mcp";
 
 pub struct WebSearchTool {
-    client: reqwest::Client,
     config: WebConfig,
     #[cfg(test)]
     parallel_endpoint: Option<String>,
@@ -33,22 +34,31 @@ pub struct WebSearchTool {
 
 impl WebSearchTool {
     pub fn new(config: WebConfig) -> Self {
-        let user_agent = config
-            .search_user_agent
-            .clone()
-            .unwrap_or_else(|| DEFAULT_SEARCH_USER_AGENT.to_string());
-        // One attempt per backend, each bounded by the configured timeout.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs))
-            .user_agent(user_agent)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client,
             config,
             #[cfg(test)]
             parallel_endpoint: None,
         }
+    }
+
+    /// Start a request with the search User-Agent. Each backend gets one attempt, bounded by the
+    /// configured timeout.
+    fn request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        let user_agent = self
+            .config
+            .search_user_agent
+            .as_deref()
+            .and_then(|agent| HeaderValue::from_str(agent).ok())
+            .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_SEARCH_USER_AGENT));
+        let client = crate::provider::shared_client().map_err(|err| err.to_string())?;
+        Ok(client
+            .request(method, url)
+            .timeout(Duration::from_secs(self.config.timeout_secs))
+            .header(reqwest::header::USER_AGENT, user_agent))
     }
 
     /// Configured backends, de-duplicated. Unknown names are reported rather than silently
@@ -161,12 +171,11 @@ impl WebSearchTool {
             Backend::BraveApi => {
                 let count = limit.to_string();
                 let response = self
-                    .client
-                    .get(backend.endpoint())
+                    .request(reqwest::Method::GET, backend.endpoint())?
                     .query(&[("q", query), ("count", count.as_str())])
                     .header(reqwest::header::ACCEPT, "application/json")
                     .header("X-Subscription-Token", key.unwrap_or_default())
-                    .send()
+                    .send_trusted()
                     .await
                     .map_err(|err| format!("request failed: {err}"))?;
                 let value = self.json_body(response).await?;
@@ -174,12 +183,11 @@ impl WebSearchTool {
             }
             _ => {
                 let response = self
-                    .client
-                    .get(backend.endpoint())
+                    .request(reqwest::Method::GET, backend.endpoint())?
                     .query(&[("q", query)])
                     .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
                     .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-                    .send()
+                    .send_trusted()
                     .await
                     .map_err(|err| format!("request failed: {err}"))?;
 
@@ -224,12 +232,12 @@ impl WebSearchTool {
         body: serde_json::Value,
         headers: &[(&str, &str)],
     ) -> Result<serde_json::Value, String> {
-        let mut request = self.client.post(endpoint).json(&body);
+        let mut request = self.request(reqwest::Method::POST, endpoint)?.json(&body);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
         let response = request
-            .send()
+            .send_trusted()
             .await
             .map_err(|err| format!("request failed: {err}"))?;
         self.json_body(response).await
@@ -269,6 +277,10 @@ impl ToolExecutor for WebSearchTool {
                 "required": ["query"]
             }),
         }
+    }
+
+    fn stops_on_cancel(&self) -> bool {
+        true
     }
 
     async fn execute(&self, call: &ToolCall) -> ToolResult {

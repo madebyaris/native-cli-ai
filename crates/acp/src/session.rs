@@ -708,10 +708,63 @@ async fn last_event_id(path: &Path) -> u64 {
     last
 }
 
-#[allow(clippy::too_many_arguments)]
-struct PumpState {
-    log_file: Option<tokio::fs::File>,
+/// Appends events to the session's log file.
+///
+/// Streamed text is held back until it is flushed to the client or another event follows, so a
+/// long answer costs one file write per screen update instead of one per token.
+struct EventLog {
+    file: Option<tokio::fs::File>,
     event_id: u64,
+    text: String,
+    lines: String,
+}
+
+impl EventLog {
+    fn push(&mut self, event: &AgentEvent) {
+        if let AgentEvent::TokensStreamed { delta } = event {
+            self.text.push_str(delta);
+            return;
+        }
+        self.end_text();
+        self.encode(event);
+    }
+
+    fn end_text(&mut self) {
+        if !self.text.is_empty() {
+            let delta = std::mem::take(&mut self.text);
+            self.encode(&AgentEvent::TokensStreamed { delta });
+        }
+    }
+
+    fn encode(&mut self, event: &AgentEvent) {
+        self.event_id += 1;
+        if let Ok(line) = EventEnvelope::encode_line(self.event_id, event) {
+            self.lines.push_str(&line);
+            self.lines.push('\n');
+        }
+    }
+
+    async fn write(&mut self) {
+        self.end_text();
+        let lines = std::mem::take(&mut self.lines);
+        if let Some(file) = self.file.as_mut()
+            && !lines.is_empty()
+        {
+            let _ = file.write_all(lines.as_bytes()).await;
+        }
+    }
+
+    /// Write everything and wait until the file has it.
+    async fn sync(&mut self) {
+        self.write().await;
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.flush().await;
+        }
+    }
+}
+
+struct PumpState {
+    log: EventLog,
     text: String,
     thought: String,
     saw_token: bool,
@@ -739,19 +792,11 @@ impl PumpState {
         );
     }
 
-    async fn record(&mut self, event: &AgentEvent) {
-        self.event_id += 1;
-        if let Some(file) = self.log_file.as_mut() {
-            let envelope = EventEnvelope::new(self.event_id, event.clone());
-            if let Ok(mut line) = serde_json::to_string(&envelope) {
-                line.push('\n');
-                let _ = file.write_all(line.as_bytes()).await;
-            }
-        }
-    }
-
     async fn handle(&mut self, event: AgentEvent) {
-        self.record(&event).await;
+        self.log.push(&event);
+        if !matches!(event, AgentEvent::TokensStreamed { .. }) {
+            self.log.write().await;
+        }
         match event {
             AgentEvent::TokensStreamed { delta } => {
                 self.text.push_str(&delta);
@@ -759,6 +804,7 @@ impl PumpState {
                 if self.text.len() >= FLUSH_BYTES {
                     self.flush();
                     self.deadline = None;
+                    self.log.write().await;
                 } else if self.deadline.is_none() {
                     self.deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
                 }
@@ -905,8 +951,12 @@ fn spawn_event_pump(
         };
 
         let mut state = PumpState {
-            log_file,
-            event_id: config.start_event_id,
+            log: EventLog {
+                file: log_file,
+                event_id: config.start_event_id,
+                text: String::new(),
+                lines: String::new(),
+            },
             text: String::new(),
             thought: String::new(),
             saw_token: false,
@@ -930,12 +980,14 @@ fn spawn_event_pump(
                         _ = tokio::time::sleep_until(at) => {
                             state.flush();
                             state.deadline = None;
+                            state.log.write().await;
                             continue;
                         }
                         request = flush_rx.recv() => {
                             state.drain(&mut event_rx).await;
                             state.flush();
                             state.deadline = None;
+                            state.log.sync().await;
                             if let Some(done) = request {
                                 let _ = done.send(());
                             }
@@ -949,6 +1001,7 @@ fn spawn_event_pump(
                         request = flush_rx.recv() => {
                             state.drain(&mut event_rx).await;
                             state.flush();
+                            state.log.sync().await;
                             if let Some(done) = request {
                                 let _ = done.send(());
                             }
@@ -960,6 +1013,7 @@ fn spawn_event_pump(
 
             let Some(event) = event else {
                 state.flush();
+                state.log.sync().await;
                 break;
             };
             state.handle(event).await;
@@ -1142,6 +1196,42 @@ mod tests {
     use super::*;
     use agent_client_protocol::schema::v1::ElicitationPropertySchema;
     use nca_common::event::QuestionOption;
+
+    #[tokio::test]
+    async fn event_log_joins_streamed_text_and_keeps_the_order() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("log.jsonl");
+        let mut log = EventLog {
+            file: Some(tokio::fs::File::create(&path).await.expect("create")),
+            event_id: 0,
+            text: String::new(),
+            lines: String::new(),
+        };
+        let token = |delta: &str| AgentEvent::TokensStreamed {
+            delta: delta.into(),
+        };
+        log.push(&token("hel"));
+        log.push(&token("lo"));
+        log.push(&AgentEvent::Error {
+            message: "stop".into(),
+        });
+        log.push(&token("again"));
+        log.sync().await;
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        let events: Vec<EventEnvelope> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one envelope per line"))
+            .collect();
+        assert_eq!(events.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(
+            matches!(&events[0].event, AgentEvent::TokensStreamed { delta } if delta == "hello")
+        );
+        assert!(matches!(&events[1].event, AgentEvent::Error { .. }));
+        assert!(
+            matches!(&events[2].event, AgentEvent::TokensStreamed { delta } if delta == "again")
+        );
+    }
 
     fn sample_question(allow_custom: bool) -> InteractiveQuestionPayload {
         InteractiveQuestionPayload {

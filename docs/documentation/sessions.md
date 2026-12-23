@@ -71,7 +71,7 @@ Append-only NDJSON log of every event in the session:
 - Context warnings and compaction events
 - Errors and status changes
 
-Each event has a monotonic `id` and `ts` (timestamp).
+Each event has a monotonic `id` and `ts` (timestamp). `nca acp` joins streamed text that arrives between two screen updates into one `TokensStreamed` event, so the log keeps all the text but not each token's own timestamp.
 
 ## Managing Sessions
 

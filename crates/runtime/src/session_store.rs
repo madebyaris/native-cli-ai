@@ -19,7 +19,7 @@ impl SessionStore {
 
     pub async fn save(&self, session: &SessionState) -> Result<(), SessionStoreError> {
         let path = self.sessions_dir.join(format!("{}.json", session.meta.id));
-        let json = serde_json::to_string_pretty(session)
+        let json = serde_json::to_string(session)
             .map_err(|e| SessionStoreError::Serialize(e.to_string()))?;
 
         tokio::fs::create_dir_all(&self.sessions_dir)
@@ -34,6 +34,13 @@ impl SessionStore {
     }
 
     pub async fn load(&self, session_id: &str) -> Result<SessionState, SessionStoreError> {
+        self.read(session_id).await
+    }
+
+    async fn read<T: serde::de::DeserializeOwned>(
+        &self,
+        session_id: &str,
+    ) -> Result<T, SessionStoreError> {
         let path = self.sessions_dir.join(format!("{session_id}.json"));
         let json = tokio::fs::read_to_string(&path).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -44,6 +51,25 @@ impl SessionStore {
         })?;
 
         serde_json::from_str(&json).map_err(|e| SessionStoreError::Deserialize(e.to_string()))
+    }
+
+    /// Child sessions recorded on a saved session, read without building its messages.
+    pub async fn child_session_ids(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<String>, SessionStoreError> {
+        #[derive(serde::Deserialize)]
+        struct Saved {
+            meta: SavedMeta,
+        }
+        #[derive(serde::Deserialize)]
+        struct SavedMeta {
+            #[serde(default)]
+            child_session_ids: Vec<String>,
+        }
+        self.read::<Saved>(session_id)
+            .await
+            .map(|saved| saved.meta.child_session_ids)
     }
 
     pub async fn load_snapshot(

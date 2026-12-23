@@ -11,17 +11,20 @@ pub mod openai_compat;
 pub mod openrouter;
 pub mod param_fallback;
 pub mod plan_cache;
+mod sse;
 #[cfg(test)]
 pub mod test_support;
 pub mod validate;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use nca_common::message::Message;
 use nca_common::tool::{ToolCall, ToolDefinition};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 /// Default HTTP User-Agent sent by all nca provider requests.
 /// Gateways behind Cloudflare can block default client User-Agents with error 1010.
@@ -133,6 +136,108 @@ pub fn client_builder() -> reqwest::ClientBuilder {
         .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
         .read_timeout(PROVIDER_READ_TIMEOUT)
         .user_agent(NCA_USER_AGENT)
+        .tls_built_in_native_certs(false)
+}
+
+static SHARED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SYSTEM_ROOTS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// The HTTP client every provider, web tool, and model lookup shares. It is built on first use,
+/// and sharing it also shares the connection pool.
+///
+/// Send its requests with [`SendRequest::send_trusted`], which adds the operating system's certificates when a
+/// server needs them.
+pub fn shared_client() -> Result<reqwest::Client, ProviderError> {
+    if let Some(client) = SYSTEM_ROOTS_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    get_or_build(&SHARED_CLIENT, client_builder())
+        .map_err(|err| ProviderError::Configuration(format!("failed to build HTTP client: {err}")))
+}
+
+fn get_or_build(
+    slot: &OnceLock<reqwest::Client>,
+    builder: reqwest::ClientBuilder,
+) -> reqwest::Result<reqwest::Client> {
+    if let Some(client) = slot.get() {
+        return Ok(client.clone());
+    }
+    let client = builder.build()?;
+    Ok(slot.get_or_init(|| client).clone())
+}
+
+/// How requests made from [`shared_client`] are sent.
+#[async_trait]
+pub trait SendRequest {
+    /// Send the request, trusting the operating system's certificates if the server needs them.
+    ///
+    /// The built-in root certificates cover public servers. A company proxy or private server
+    /// signs with a CA that only the operating system knows, so an unknown issuer retries once
+    /// with those certificates, and later requests start with them. Loading them for everyone
+    /// would cost about 85 ms of CPU and 4 MB on macOS.
+    async fn send_trusted(self) -> reqwest::Result<reqwest::Response>;
+}
+
+#[async_trait]
+impl SendRequest for reqwest::RequestBuilder {
+    async fn send_trusted(self) -> reqwest::Result<reqwest::Response> {
+        let (client, request) = self.build_split();
+        let request = request?;
+        let retry = request.try_clone();
+        match (client.execute(request).await, retry) {
+            (Err(err), Some(retry)) if is_unknown_issuer(&err) => {
+                let builder = client_builder().tls_built_in_native_certs(true);
+                get_or_build(&SYSTEM_ROOTS_CLIENT, builder)?
+                    .execute(retry)
+                    .await
+            }
+            (result, _) => result,
+        }
+    }
+}
+
+fn is_unknown_issuer(err: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        if cause.to_string().contains("UnknownIssuer") {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+/// The shared HTTP client plus the headers one provider sends on every request.
+#[derive(Clone)]
+pub struct ProviderClient {
+    headers: HeaderMap,
+}
+
+impl ProviderClient {
+    /// Send `headers` with every request made through this client.
+    pub fn new(headers: HeaderMap) -> Self {
+        Self { headers }
+    }
+
+    /// Start a JSON `POST`. An entry in `extra_headers` replaces the provider header of that name.
+    pub fn post_json(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        extra_headers: &BTreeMap<String, String>,
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
+        let mut headers = self.headers.clone();
+        for (name, value) in extra_headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                ProviderError::Configuration(format!("invalid header name '{name}': {err}"))
+            })?;
+            let header_value = HeaderValue::from_str(value).map_err(|err| {
+                ProviderError::Configuration(format!("invalid header value for '{name}': {err}"))
+            })?;
+            headers.insert(header_name, header_value);
+        }
+        Ok(shared_client()?.post(url).headers(headers).json(body))
+    }
 }
 
 /// Compute backoff delay for a retryable provider error, honoring `Retry-After` on 429s.
@@ -180,5 +285,42 @@ impl ProviderError {
     /// Whether repeating the same request may succeed.
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::RateLimited { .. } | Self::Transient(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_header_replaces_the_provider_header_of_the_same_name() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-title", HeaderValue::from_static("nca"));
+        headers.insert("x-kept", HeaderValue::from_static("yes"));
+        let extra = BTreeMap::from([("X-Title".to_string(), "custom".to_string())]);
+
+        let request = ProviderClient::new(headers)
+            .post_json("http://127.0.0.1/", &serde_json::json!({}), &extra)
+            .and_then(|request| {
+                request
+                    .build()
+                    .map_err(|err| ProviderError::Other(err.to_string()))
+            })
+            .expect("request");
+
+        let titles: Vec<_> = request.headers().get_all("x-title").iter().collect();
+        assert_eq!(titles, ["custom"]);
+        assert_eq!(request.headers()["x-kept"], "yes");
+    }
+
+    #[test]
+    fn invalid_extra_header_is_a_configuration_error() {
+        let extra = BTreeMap::from([("bad name".to_string(), "v".to_string())]);
+        let result = ProviderClient::new(HeaderMap::new()).post_json(
+            "http://127.0.0.1/",
+            &serde_json::json!({}),
+            &extra,
+        );
+        assert!(matches!(result, Err(ProviderError::Configuration(_))));
     }
 }
