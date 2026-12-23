@@ -65,6 +65,9 @@ pub fn ask_mode_shell_block_reason(command: &str, workspace: Option<&Path>) -> O
     if let Some(reason) = expandable_syntax(trimmed) {
         return Some(reason);
     }
+    if let Some(reason) = unquoted_glob(trimmed) {
+        return Some(reason);
+    }
 
     for segment in split_segments(trimmed) {
         if let Some(reason) = segment_block_reason(segment, workspace) {
@@ -96,6 +99,42 @@ fn expandable_syntax(command: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Unquoted `*`, `?`, and `[` expand before the allowlist can see the real
+/// paths, and a match may be a symlink that leaves the workspace.
+fn unquoted_glob(command: &str) -> Option<String> {
+    for segment in split_segments(command) {
+        if segment_args_have_unquoted_glob(segment) {
+            return Some("uses an unquoted glob".into());
+        }
+    }
+    None
+}
+
+fn segment_args_have_unquoted_glob(segment: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut seen_program = false;
+    let mut in_word = false;
+    for ch in segment.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => in_word = true,
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                in_word = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_word {
+                    seen_program = true;
+                    in_word = false;
+                }
+            }
+            None if seen_program && matches!(ch, '*' | '?' | '[') => return true,
+            None => in_word = true,
+        }
+    }
+    false
 }
 
 fn ambiguous_syntax(command: &str) -> Option<String> {
@@ -199,11 +238,40 @@ fn segment_block_reason(segment: &str, workspace: Option<&Path>) -> Option<Strin
             }
         }
         "sort" => {
-            if args
-                .iter()
-                .any(|arg| *arg == "-o" || arg.starts_with("-o") || arg.starts_with("--output"))
-            {
-                return Some("runs `sort` with an output file".into());
+            if args.iter().any(|arg| {
+                *arg == "-o"
+                    || arg.starts_with("-o")
+                    || arg.starts_with("--output")
+                    || *arg == "--compress-program"
+                    || arg.starts_with("--compress-program=")
+            }) {
+                return Some("runs `sort` with an output file or helper program".into());
+            }
+        }
+        "uniq" => {
+            if uniq_writes_output(args) {
+                return Some("runs `uniq` with an output file".into());
+            }
+        }
+        "rg" => {
+            if args.iter().any(|arg| {
+                arg == "--pre"
+                    || arg.starts_with("--pre=")
+                    || arg == "--pre-glob"
+                    || arg.starts_with("--pre-glob=")
+                    || arg == "--hostname-bin"
+                    || arg.starts_with("--hostname-bin=")
+            }) {
+                return Some("runs `rg` with a helper program".into());
+            }
+        }
+        "file" => {
+            if args.iter().any(|arg| {
+                arg == "-C"
+                    || arg.starts_with("--compile")
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('C'))
+            }) {
+                return Some("runs `file` with compile output".into());
             }
         }
         "cd" if args.is_empty() || args.iter().any(|arg| arg == "-") => {
@@ -221,7 +289,9 @@ fn segment_block_reason(segment: &str, workspace: Option<&Path>) -> Option<Strin
 fn path_outside_workspace(words: &[String], workspace: Option<&Path>) -> Option<String> {
     let Some(workspace) = workspace else {
         // Without a workspace root, any path-looking argument is unproven.
-        if words.iter().skip(1).any(|word| looks_like_path(word)) {
+        if words.iter().skip(1).any(|word| {
+            looks_like_path(word) || attached_option_path(word).is_some_and(looks_like_path)
+        }) {
             return Some("path cannot be checked against the workspace".into());
         }
         return None;
@@ -231,7 +301,8 @@ fn path_outside_workspace(words: &[String], workspace: Option<&Path>) -> Option<
         .unwrap_or_else(|_| workspace.to_path_buf());
     for word in words.iter().skip(1) {
         if word.starts_with('-') {
-            if let Some((_, value)) = word.split_once('=')
+            if let Some(value) = attached_option_path(word)
+                && (looks_like_path(value) || value.starts_with(".."))
                 && path_escapes(value, &root)
             {
                 return Some(format!("targets `{value}` outside the workspace"));
@@ -261,6 +332,62 @@ fn path_outside_workspace(words: &[String], workspace: Option<&Path>) -> Option<
         }
     }
     None
+}
+
+/// Path text glued to an option: `--file=/etc/passwd`, `-f../outside`,
+/// `-f/etc/patterns`. A bare flag such as `-n` has no attached path.
+fn attached_option_path(word: &str) -> Option<&str> {
+    if !word.starts_with('-') || word == "-" || word == "--" {
+        return None;
+    }
+    if let Some((_, value)) = word.split_once('=') {
+        return (!value.is_empty()).then_some(value);
+    }
+    if word.starts_with("--") {
+        return None;
+    }
+    let body = &word[1..];
+    for (index, _) in body.char_indices() {
+        if index == 0 {
+            continue;
+        }
+        let rest = &body[index..];
+        if rest.starts_with('/')
+            || rest.starts_with('~')
+            || rest.starts_with("./")
+            || rest.starts_with("../")
+            || rest == ".."
+        {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn uniq_writes_output(args: &[String]) -> bool {
+    let mut positionals = 0usize;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            positionals += args.len() - index - 1;
+            break;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let takes_value = matches!(
+                arg,
+                "-f" | "-s" | "-w" | "--skip-fields" | "--skip-chars" | "--check-chars"
+            );
+            if takes_value {
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+        positionals += 1;
+        index += 1;
+    }
+    positionals > 1
 }
 
 fn path_escapes(candidate: &str, root: &Path) -> bool {
@@ -324,6 +451,12 @@ fn git_block_reason(args: &[String]) -> Option<String> {
         "diff" => !rest
             .iter()
             .any(|arg| arg.starts_with("--output") || arg == "--ext-diff"),
+        "grep" => !rest.iter().any(|arg| {
+            arg == "-O"
+                || arg.starts_with("-O")
+                || arg == "--open-files-in-pager"
+                || arg.starts_with("--open-files-in-pager=")
+        }),
         _ => true,
     };
     if allowed {
@@ -426,6 +559,12 @@ mod tests {
             "git branch -a",
             "git tag --list",
             "git remote -v",
+            "uniq note.txt",
+            "rg TODO src",
+            "file note.txt",
+            "git grep hello",
+            "find src -name '*.rs'",
+            "cat '*.txt'",
         ] {
             assert_eq!(
                 ask_mode_shell_block_reason(command, Some(dir.path())),
@@ -502,5 +641,47 @@ mod tests {
         let reason = ask_mode_shell_block_reason("cat symlink_to_etc", Some(dir.path()));
         assert!(reason.is_some(), "{reason:?}");
         let _ = fs::remove_file(outside);
+    }
+
+    #[test]
+    fn write_and_exec_flags_must_ask() {
+        let dir = workspace();
+        for command in [
+            "uniq note.txt out.txt",
+            "rg --pre cat TODO src",
+            "rg --pre=cat TODO src",
+            "rg --pre-glob '*.txt' TODO",
+            "rg --hostname-bin hostname TODO",
+            "sort --compress-program=gzip note.txt",
+            "git grep -O less hello",
+            "git grep --open-files-in-pager=less hello",
+            "file -C -m note.txt",
+            "file --compile -m note.txt",
+        ] {
+            let reason = ask_mode_shell_block_reason(command, Some(dir.path()));
+            assert!(reason.is_some(), "{command} -> {reason:?}");
+        }
+    }
+
+    #[test]
+    fn unquoted_globs_must_ask() {
+        let dir = workspace();
+        for command in ["cat *", "cat *.txt", "cat note.???", "cat note[.]txt"] {
+            let reason = ask_mode_shell_block_reason(command, Some(dir.path()));
+            assert!(reason.is_some(), "{command} -> {reason:?}");
+        }
+    }
+
+    #[test]
+    fn option_attached_paths_must_stay_inside_the_workspace() {
+        let dir = workspace();
+        for command in [
+            "grep -f../outside note.txt",
+            "rg -f/etc/patterns src",
+            "grep --file=/etc/passwd note.txt",
+        ] {
+            let reason = ask_mode_shell_block_reason(command, Some(dir.path()));
+            assert!(reason.is_some(), "{command} -> {reason:?}");
+        }
     }
 }
