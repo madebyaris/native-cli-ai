@@ -136,11 +136,14 @@ const OTHER_CHECK_PREFIXES: &[&str] = &[
     "mypy",
 ];
 
-/// Commands that only look at files. Running one after an edit does not test the edit.
-const INSPECTION_COMMANDS: &[&str] = &[
-    "awk", "cat", "cd", "cut", "diff", "du", "echo", "file", "find", "git", "grep", "head", "jq",
-    "ls", "nl", "printf", "pwd", "rg", "sed", "sort", "stat", "tail", "tee", "test", "tr", "tree",
-    "true", "uniq", "wc", "which", "[",
+/// Commands that only inspect files or perform filesystem/shell housekeeping without running or
+/// testing code. Running one after an edit does not verify the edit.
+const NON_VERIFICATION_COMMANDS: &[&str] = &[
+    "awk", "cat", "cd", "chmod", "chown", "cp", "cut", "date", "diff", "du", "echo", "env",
+    "export", "false", "file", "find", "git", "grep", "head", "hostname", "id", "jq", "kill", "ln",
+    "ls", "mkdir", "mktemp", "mv", "nl", "pgrep", "pkill", "printf", "ps", "pwd", "rg", "rm",
+    "rmdir", "sed", "set", "sleep", "sort", "stat", "tail", "tee", "test", "touch", "tr", "tree",
+    "true", "umask", "uname", "uniq", "unset", "wc", "which", "whoami", "[",
 ];
 
 /// Whether a successful shell command line is enough to skip the reminder to verify an edit.
@@ -157,7 +160,7 @@ pub(crate) fn verifies_edit(command: &str) -> bool {
     steps
         .iter()
         .filter_map(|step| program(step).next())
-        .any(|name| !INSPECTION_COMMANDS.contains(&name))
+        .any(|name| !NON_VERIFICATION_COMMANDS.contains(&name))
 }
 
 /// Split a command line at its unquoted separators, leaving out heredoc bodies.
@@ -209,7 +212,10 @@ fn program(step: &str) -> impl Iterator<Item = &str> {
 /// The check has to decide the exit status of the whole line, so one that is piped into another
 /// command, followed by `||`, or followed by a separate statement does not count.
 fn runs_validation(command: &str) -> bool {
-    let command = command.replace("2>&1", " ");
+    let command = command
+        .replace("2>&1", " ")
+        .replace(">&", " ")
+        .replace("&>", " ");
     let Some(last) = command
         .split(['\n', ';'])
         .map(str::trim)
@@ -253,6 +259,7 @@ mod allowlist_tests {
             "python3 - <<'EOF'\nimport routes\nEOF",
             "cat > t.py <<EOF\nprint(1)\nEOF\npython3 t.py",
             "python3 -c \"import json; json.load(open('a.json'))\"",
+            "cargo test &>test.log",
         ] {
             assert!(verifies_edit(command), "{command}");
         }
@@ -265,6 +272,8 @@ mod allowlist_tests {
             "cat > t.py <<'EOF'\nimport os\nEOF",
             "cargo test 2>&1 | tail -20",
             "cargo test || true",
+            "mkdir -p tmp && touch tmp/a",
+            "rm -f tmp/a && sleep 1",
         ] {
             assert!(!verifies_edit(command), "{command}");
         }

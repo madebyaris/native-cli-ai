@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const HTTP_TIMEOUT_SECS: u64 = 12;
@@ -71,6 +71,8 @@ fn anthropic_catalog_cache() -> &'static Mutex<Option<AnthropicCatalogEntry>> {
 }
 
 // --- OpenAI ---
+
+const MAX_OPENAI_CATALOG_CACHE_ENTRIES: usize = 32;
 
 struct OpenAiCatalogEntry {
     fetched_at: Instant,
@@ -497,21 +499,24 @@ fn openai_context_from_catalog(value: &serde_json::Value, model: &str) -> Option
 }
 
 type CatalogFetchLock = Arc<tokio::sync::Mutex<Option<Instant>>>;
+type WeakCatalogFetchLock = Weak<tokio::sync::Mutex<Option<Instant>>>;
 
 /// One lock per catalog cache key, so simultaneous lookups for the same endpoint share one
-/// request without blocking unrelated providers. Holds the end of the last failed request for
-/// that key so a lookup that waited for it fails with it instead of waiting for the same timeout.
+/// request without blocking unrelated providers. Weak entries are pruned once no lookup is using
+/// them so idle keys do not accumulate over the lifetime of a long-running process.
 fn openai_catalog_lock(cache_key: &str) -> CatalogFetchLock {
-    static CELL: OnceLock<Mutex<BTreeMap<String, CatalogFetchLock>>> = OnceLock::new();
+    static CELL: OnceLock<Mutex<BTreeMap<String, WeakCatalogFetchLock>>> = OnceLock::new();
     let locks = CELL.get_or_init(|| Mutex::new(BTreeMap::new()));
     let Ok(mut guard) = locks.lock() else {
         return Arc::new(tokio::sync::Mutex::new(None));
     };
-    Arc::clone(
-        guard
-            .entry(cache_key.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
-    )
+    guard.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(existing) = guard.get(cache_key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(None));
+    guard.insert(cache_key.to_string(), Arc::downgrade(&lock));
+    lock
 }
 
 async fn openai_catalog(
@@ -523,11 +528,11 @@ async fn openai_catalog(
     let cache_key = format!("openai|{}|{:x}", base, api_key_tag(api_key));
     let lock = openai_catalog_lock(&cache_key);
     let mut last_failure = lock.lock().await;
+    let ttl = catalog_cache_ttl();
     {
-        let guard = openai_catalog_cache().lock().ok()?;
-        if let Some(entry) = guard.get(&cache_key)
-            && !cache_stale(entry.fetched_at, catalog_cache_ttl())
-        {
+        let mut guard = openai_catalog_cache().lock().ok()?;
+        guard.retain(|_, entry| !cache_stale(entry.fetched_at, ttl));
+        if let Some(entry) = guard.get(&cache_key) {
             tracing::debug!("openai models catalog cache hit");
             return Some(Arc::clone(&entry.value));
         }
@@ -541,6 +546,16 @@ async fn openai_catalog(
     };
     let value = Arc::new(value);
     if let Ok(mut guard) = openai_catalog_cache().lock() {
+        guard.retain(|_, entry| !cache_stale(entry.fetched_at, ttl));
+        if !guard.contains_key(&cache_key)
+            && guard.len() >= MAX_OPENAI_CATALOG_CACHE_ENTRIES
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
         guard.insert(
             cache_key,
             OpenAiCatalogEntry {
@@ -1149,24 +1164,49 @@ mod disk_cache_tests {
 
     #[tokio::test]
     async fn lookups_for_different_endpoints_do_not_block_each_other() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let client = http_client().expect("client");
         let body = r#"{"data":[{"id":"m","context_length":1000}]}"#;
-        let (slow_base, _) = model_list_server("200 OK", body, Duration::from_millis(400)).await;
-        let (fast_base, _) = model_list_server("200 OK", body, Duration::from_millis(10)).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let slow_base = format!("http://{}", listener.local_addr().expect("address"));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+
+        let (fast_base, _) = model_list_server("200 OK", body, Duration::ZERO).await;
 
         let slow = tokio::spawn({
             let client = http_client().expect("client");
             async move { openai_catalog(&client, &slow_base, "k").await }
         });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let started = Instant::now();
-        let fast = openai_catalog(&client, &fast_base, "k").await;
+        entered_rx.await.expect("slow request started");
+        let fast = tokio::time::timeout(
+            Duration::from_secs(5),
+            openai_catalog(&client, &fast_base, "k"),
+        )
+        .await
+        .expect("fast endpoint blocked on unrelated slow lookup");
         assert!(fast.is_some());
-        assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "fast endpoint waited on unrelated slow lookup: {:?}",
-            started.elapsed()
-        );
+        let _ = release_tx.send(());
         assert!(slow.await.expect("join").is_some());
     }
 

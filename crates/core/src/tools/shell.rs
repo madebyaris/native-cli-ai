@@ -16,6 +16,7 @@ const TAIL_BYTES: usize = 1024 * 1024;
 /// so every later request pays for it again.
 const MAX_MODEL_CHARS: usize = 8_000;
 const SAVED_OUTPUT_PREFIX: &str = "nca-output-";
+const SAVED_OUTPUT_SUFFIX: &str = ".log";
 /// How long a saved output is kept. Saving the next one removes those that are older.
 const SAVED_OUTPUT_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long to keep reading once the shell has exited. A command it left in the background keeps
@@ -166,7 +167,7 @@ fn save_output(output: &str) -> std::io::Result<std::path::PathBuf> {
     remove_old_outputs(&std::env::temp_dir(), SAVED_OUTPUT_AGE);
     let mut file = tempfile::Builder::new()
         .prefix(SAVED_OUTPUT_PREFIX)
-        .suffix(".log")
+        .suffix(SAVED_OUTPUT_SUFFIX)
         .tempfile()?;
     file.write_all(output.as_bytes())?;
     let (_, path) = file.keep().map_err(|err| err.error)?;
@@ -179,10 +180,10 @@ fn remove_old_outputs(dir: &Path, age: Duration) {
         return;
     };
     for entry in entries.flatten() {
-        let saved = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(SAVED_OUTPUT_PREFIX));
+        let saved = entry.file_type().is_ok_and(|kind| kind.is_file())
+            && entry.file_name().to_str().is_some_and(|name| {
+                name.starts_with(SAVED_OUTPUT_PREFIX) && name.ends_with(SAVED_OUTPUT_SUFFIX)
+            });
         let old = || {
             let written = entry.metadata().and_then(|meta| meta.modified()).ok()?;
             written.elapsed().ok().map(|elapsed| elapsed > age)
@@ -580,14 +581,17 @@ mod tests {
     fn only_old_saved_outputs_are_removed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let saved = dir.path().join("nca-output-a.log");
+        let non_log = dir.path().join("nca-output-a.txt");
         let other = dir.path().join("notes.log");
         std::fs::write(&saved, "x").expect("write");
+        std::fs::write(&non_log, "x").expect("write");
         std::fs::write(&other, "x").expect("write");
         remove_old_outputs(dir.path(), Duration::from_secs(3600));
         assert!(saved.exists());
         std::thread::sleep(Duration::from_millis(20));
         remove_old_outputs(dir.path(), Duration::ZERO);
         assert!(!saved.exists());
+        assert!(non_log.exists());
         assert!(other.exists());
     }
 

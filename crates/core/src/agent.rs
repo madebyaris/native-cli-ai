@@ -46,7 +46,7 @@ const MAX_RAW_ARGUMENTS_IN_ERROR: usize = 500;
 const LENGTH_LIMIT_MESSAGE: &str = "Model stopped at its output token limit before producing a visible answer. Reasoning models can spend the whole budget on hidden reasoning; raise `model.max_tokens` in config or choose a non-reasoning model.";
 const EMPTY_RESPONSE_NUDGE: &str = "Your last reply was empty. Continue the task: call a tool if you still need information or an action, otherwise give the final answer now.";
 const LENGTH_LIMIT_NUDGE: &str = "Your last reply reached the output token limit before any visible text or tool call, and its reasoning was lost. Do not plan the whole task again. Take one small step now: make a single tool call, or write one part of the answer. Write large files in parts.";
-const LENGTH_LIMIT_FINAL_NUDGE: &str = "Your last two replies both hit the output token limit before any visible text or tool call. Keep your reasoning to a few sentences and make one small tool call right away, such as writing an initial file skeleton and adding to it in later steps.";
+const LENGTH_LIMIT_FINAL_NUDGE: &str = "Two replies have hit the output token limit before any visible text or tool call. Keep your reasoning to a few sentences and make one small tool call right away, such as writing an initial file skeleton and adding to it in later steps.";
 const VERIFICATION_NUDGE: &str = "You changed files in this turn but have not run a validation check since. Run the most relevant check with run_validation, such as the build or test command, then give the final answer. If no check can run here, say exactly why.";
 
 fn is_interactive_tool(name: &str) -> bool {
@@ -1639,7 +1639,10 @@ mod loop_tests {
         let recorded = requests.lock().expect("requests");
         assert_eq!(recorded.len(), 3);
         assert!(has_harness_note(&recorded[1].messages, "one small step"));
-        assert!(has_harness_note(&recorded[2].messages, "last two replies"));
+        assert!(has_harness_note(
+            &recorded[2].messages,
+            "Two replies have hit the output token limit"
+        ));
     }
 
     #[tokio::test]

@@ -231,6 +231,7 @@ impl CommandCodeProvider {
                 ] {
                     let overridden = extra_headers
                         .keys()
+                        .chain(self.config.extra_headers.keys())
                         .any(|extra| extra.eq_ignore_ascii_case(name));
                     if !overridden {
                         req = req.header(name, value);
