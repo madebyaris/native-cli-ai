@@ -32,13 +32,13 @@ The [fx vs nca benchmark](https://troupe-harness-bench.pages.dev/) (23 December 
 3. Run `nca acp` on a current-thread runtime. Other commands, including the TUI, keep the multi-thread runtime.
 4. Send the output of a failed command to the model, with the exit status.
 5. Return search results as compact text grouped by file.
-6. Count a passing test, build, or lint command through `execute_bash` as verification.
+6. Count a passing test, build, or lint command through `execute_bash` as verification, when its exit status decides the result of the command line.
 7. Read the branch from `.git/HEAD`, and read only the metadata when merging child sessions on save.
 8. Kill the whole process group when a command is cancelled or times out, so it stops using CPU and memory.
 9. When reasoning uses up the output limit, ask once for a smaller step before failing.
 10. Keep the TUI out of ACP: a test checks that `nca-acp` and what it depends on never depend on `nca-tui`.
 
-11. Keep both ends of long command output, 16,000 characters in all, and save the full output to a file the model can search.
+11. Keep both ends of long command output, 16,000 characters in all, and save the captured output to a file the model can search.
 
 ## Results on macOS
 
