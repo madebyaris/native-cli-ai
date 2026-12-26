@@ -103,8 +103,19 @@ where
                             // flight: release both at once (the second is
                             // stashed for the next call). A lone chunk is a
                             // drip: hold it to the window end so the socket
-                            // keeps coalescing.
-                            match self.poll_stream_now() {
+                            // keeps coalescing. The yields give the
+                            // connection driver a runtime slice to refill
+                            // the body buffer — without them the probe
+                            // races it and always sees an empty buffer.
+                            let mut probed = std::task::Poll::Pending;
+                            for _ in 0..8 {
+                                probed = self.poll_stream_now();
+                                if probed.is_ready() {
+                                    break;
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                            match probed {
                                 std::task::Poll::Ready(Some(next)) => {
                                     self.stashed = Some(next);
                                     PacedRead::Item(Ok(chunk), READ_PACE)
