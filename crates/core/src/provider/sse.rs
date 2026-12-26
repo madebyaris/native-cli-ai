@@ -35,6 +35,13 @@ pub(super) enum PacedRead<I> {
 /// stream error. A data chunk that arrives early inside the window is held
 /// only until the window ends, so no trailing chunk is lost; any further
 /// bytes stay in the socket buffer until the next read.
+///
+/// One exception: bytes that are *already* buffered when a paced read starts
+/// (a burst that landed all at once) are drained immediately. Reading them
+/// costs no wake-up — we are already awake — and holding them would stretch
+/// a burst reply by one pace step per socket read for no saving. Pacing
+/// only holds reads while the socket is empty, which is exactly the
+/// trickle case it exists for.
 pub(super) struct ReadPacer<S> {
     stream: S,
     pace_until: Option<tokio::time::Instant>,
@@ -64,6 +71,15 @@ where
         match self.pace_until.take() {
             None => self.read_now(tx).await,
             Some(until) => {
+                // Bulk already buffered (burst): drain it now instead of
+                // holding each socket read for a full pace step.
+                match self.poll_stream_now() {
+                    std::task::Poll::Ready(Some(item)) => {
+                        return PacedRead::Item(item, std::time::Duration::ZERO);
+                    }
+                    std::task::Poll::Ready(None) => return PacedRead::End,
+                    std::task::Poll::Pending => {}
+                }
                 tokio::select! {
                     _ = tokio::time::sleep_until(until) => self.read_now(tx).await,
                     item = self.stream.next() => match item {
@@ -82,6 +98,15 @@ where
                 }
             }
         }
+    }
+
+    /// Poll the stream once without waiting. `Ready(None)` is end of stream;
+    /// `Pending` means the socket is empty (any waker registered here is a
+    /// no-op and is replaced by the real poll that follows).
+    fn poll_stream_now(&mut self) -> std::task::Poll<Option<Result<T, E>>> {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        std::pin::Pin::new(&mut self.stream).poll_next(&mut cx)
     }
 
     async fn read_now(&mut self, tx: &ChunkSender) -> PacedRead<Result<T, E>> {
@@ -268,11 +293,15 @@ mod tests {
     async fn pacer_holds_a_quick_read_until_the_next_pace_step() {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let sender = ChunkSender::new(tx);
-        let mut pacer = ReadPacer::new(futures_util::stream::iter([
-            Ok::<u8, String>(1),
-            Ok(2),
-            Ok(3),
-        ]));
+        // Chunk 1 at once, chunk 2 after 5 ms (inside the pace window),
+        // chunk 3 at once after that: a trickle faster than the cadence.
+        let trickle = futures_util::stream::iter([Ok::<u8, String>(1)])
+            .chain(futures_util::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok::<u8, String>(2)
+            }))
+            .chain(futures_util::stream::iter([Ok(3)]));
+        let mut pacer = ReadPacer::new(Box::pin(trickle));
         let start = tokio::time::Instant::now();
 
         let PacedRead::Item(Ok(first), waited) = pacer.next_paced(&sender).await else {
@@ -281,8 +310,8 @@ mod tests {
         assert_eq!(first, 1);
         pacer.pace_if_quick(waited < READ_PACE);
 
-        // The second chunk is already buffered, but pacing holds it to the
-        // next 16 ms step instead of returning it at once.
+        // Chunk 2 arrives inside the window, but pacing holds it to the
+        // next 16 ms step so the socket buffer coalesces the trickle.
         let PacedRead::Item(Ok(second), _) = pacer.next_paced(&sender).await else {
             panic!("second read");
         };
@@ -298,6 +327,42 @@ mod tests {
         };
         assert_eq!(third, 3);
         assert!(matches!(pacer.next_paced(&sender).await, PacedRead::End));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacer_drains_already_buffered_bulk_without_pacing() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let sender = ChunkSender::new(tx);
+        // A burst: every chunk is buffered before the first read finishes.
+        let mut pacer = ReadPacer::new(futures_util::stream::iter([
+            Ok::<u8, String>(1),
+            Ok(2),
+            Ok(3),
+        ]));
+
+        let PacedRead::Item(Ok(first), waited) = pacer.next_paced(&sender).await else {
+            panic!("first read");
+        };
+        assert_eq!(first, 1);
+        pacer.pace_if_quick(waited < READ_PACE);
+
+        // Already-buffered bytes drain at once — holding each socket read
+        // for a pace step would stretch a burst reply by seconds.
+        let before = tokio::time::Instant::now();
+        let PacedRead::Item(Ok(second), waited) = pacer.next_paced(&sender).await else {
+            panic!("second read");
+        };
+        assert_eq!(second, 2);
+        assert!(
+            before.elapsed() < READ_PACE,
+            "buffered burst was held by pacing: {:?}",
+            before.elapsed()
+        );
+        pacer.pace_if_quick(waited < READ_PACE);
+        let PacedRead::Item(Ok(third), _) = pacer.next_paced(&sender).await else {
+            panic!("third read");
+        };
+        assert_eq!(third, 3);
     }
 
     #[tokio::test(start_paused = true)]
@@ -370,10 +435,12 @@ mod tests {
             before.elapsed()
         );
 
-        // Downstream close (cancel) inside the window.
+        // Downstream close (cancel) inside the window, with nothing buffered.
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let sender = ChunkSender::new(tx);
-        let mut pacer = ReadPacer::new(futures_util::stream::iter([Ok::<u8, String>(1), Ok(2)]));
+        let idle_after_first = futures_util::stream::iter([Ok::<u8, String>(1)])
+            .chain(futures_util::stream::pending::<Result<u8, String>>());
+        let mut pacer = ReadPacer::new(Box::pin(idle_after_first));
         let PacedRead::Item(Ok(_), waited) = pacer.next_paced(&sender).await else {
             panic!("first read");
         };
