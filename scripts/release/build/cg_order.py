@@ -22,6 +22,21 @@ the demangled-name map built from `nm` / `nm -C`. If fewer than
 ``--min-match`` (default 75%) of recorded nca symbols match, this script
 exits non-zero instead of emitting an ordering for a different binary.
 
+Callgrind does not record bare symbol names only. Recursive calls are
+recorded as separate functions with a depth suffix (``foo'2``, ``foo'3``,
+...; on aarch64 valgrind the call-stack tracking behind this produces
+on the order of a thousand such phantom variants, while x86_64 produces
+a handful -- the matched base symbols are identical, only the variant
+count differs), PLT/veneer-mediated calls may carry ``@plt`` / ``$veneer``
+suffixes, LLVM clones carry ``.part.N``-style suffixes, and demanglers
+disagree on legacy ``::h<hash>`` suffixes and v0 crate disambiguators
+(``alloc[cdc26ce5ca339f6b]::io``). ``normalize_name`` strips exactly
+those decorations, and the match gate counts *distinct normalized*
+recorded names, so variants of one symbol count once. Normalization
+never removes path components, so a profile recorded from a genuinely
+different binary still fails the gate; on failure the top unmatched
+recorded names (by cost) are printed to stderr for diagnosis.
+
 The emitted ordering file contains mangled symbol names, one per line,
 as expected by `lld --symbol-ordering-file`. Never commit a generated
 ordering file: symbol names contain rustc hashes and must be regenerated
@@ -59,7 +74,33 @@ COST_LINE = re.compile(r"^(?:\*|[+-]?\d+)\s+(\d+)\s*$")
 FN_LINE = re.compile(r"^fn=\((\d+)\)(?:\s+(.*\S))?\s*$")
 CFN_LINE = re.compile(r"^cfn=\((\d+)\)(?:\s+(.*\S))?\s*$")
 ADDRESS_NAME = re.compile(r"^0x[0-9a-fA-F]+$")
-CLONE_SUFFIX = re.compile(r"\.(?:llvm|part|isra|constprop|clone|cold)(?:\.\d+)?$")
+CLONE_SUFFIX = re.compile(r"\.(?:llvm|part|isra|constprop|clone|cold)(?:\.\d+)*$")
+RECURSION_SUFFIX = re.compile(r"'\d+$")
+PLT_SUFFIX = re.compile(r"@plt$")
+VENEER_SUFFIX = re.compile(r"\$veneer$")
+LEGACY_HASH_SUFFIX = re.compile(r"::h[0-9a-fA-F]{16,}$")
+CRATE_DISAMBIGUATOR = re.compile(r"(\w)\[[0-9a-fA-F]{8,32}\](?=::)")
+
+
+def normalize_name(name: str) -> str:
+    """Collapse callgrind/nm spelling variants of one symbol to a single key.
+
+    Strips, in any order or combination: callgrind recursion-depth
+    suffixes (``'2``), LLVM/GCC clone suffixes (``.part.0``, ``.llvm.123``),
+    ``@plt`` / ``$veneer`` call-target suffixes, the legacy demangled
+    ``::h<hash>`` suffix, and v0 crate disambiguators (``alloc[cdc2...]::``).
+    No path components are removed, so distinct functions stay distinct.
+    """
+    normalized = CRATE_DISAMBIGUATOR.sub(r"\1", name)
+    while True:
+        stripped = RECURSION_SUFFIX.sub("", normalized)
+        stripped = CLONE_SUFFIX.sub("", stripped)
+        stripped = PLT_SUFFIX.sub("", stripped)
+        stripped = VENEER_SUFFIX.sub("", stripped)
+        stripped = LEGACY_HASH_SUFFIX.sub("", stripped)
+        if stripped == normalized:
+            return normalized
+        normalized = CRATE_DISAMBIGUATOR.sub(r"\1", stripped)
 
 
 def parse_callgrind_file(path: Path, costs: dict[str, int], order_seen: dict[str, int]) -> None:
@@ -148,10 +189,25 @@ def build_name_maps(binary: Path) -> tuple[dict[str, list[str]], set[str]]:
     for key, mangled_names in mangled.items():
         direct.update(mangled_names)
         demangled_names = sorted(demangled.get(key, []))
-        for name in mangled_names:
-            direct.add(name)
-        for demangled_name, mangled_name in zip(demangled_names, sorted(mangled_names)):
+        mangled_sorted = sorted(mangled_names)
+        if len(demangled_names) == len(mangled_sorted):
+            pairs = zip(demangled_names, mangled_sorted)
+        else:
+            # Alias group at one address whose mangled/demangled counts
+            # differ (e.g. a veneer/PLT stub sharing the target's address,
+            # or nm suppressing mapping symbols in one mode). Zipping by
+            # sorted order would silently drop demangled names past the
+            # shorter list, so map the whole group to each other instead.
+            pairs = [
+                (demangled_name, mangled_name)
+                for demangled_name in demangled_names
+                for mangled_name in mangled_sorted
+            ]
+        for demangled_name, mangled_name in pairs:
             demap.setdefault(demangled_name, []).append(mangled_name)
+            normalized = normalize_name(demangled_name)
+            if normalized != demangled_name:
+                demap.setdefault(normalized, []).append(mangled_name)
     return demap, direct
 
 
@@ -180,9 +236,9 @@ def text_symbols_by_address(binary: Path) -> list[str]:
 def candidates(name: str) -> list[str]:
     """Name variants to try when mapping a recorded name to a symbol."""
     variants = [name]
-    stripped = CLONE_SUFFIX.sub("", name)
-    if stripped != name:
-        variants.append(stripped)
+    normalized = normalize_name(name)
+    if normalized != name:
+        variants.append(normalized)
     return variants
 
 
@@ -245,18 +301,35 @@ def main() -> int:
         if is_nca_symbol(name, direct):
             recorded_nca.append(name)
 
-    mangled_by_name: dict[str, list[str]] = {}
-    matched = 0
+    # Count distinct normalized symbols: callgrind variants of one symbol
+    # (recursion-depth, clone, PLT/veneer suffixes) are one recorded symbol,
+    # not several. Every raw variant still gets its mangled mapping so the
+    # phase tiers below see the same names the profiles recorded.
+    groups: dict[str, list[str]] = {}
     for name in recorded_nca:
-        mapped = map_recorded(name, demap, direct)
+        groups.setdefault(normalize_name(name), []).append(name)
+
+    mangled_by_name: dict[str, list[str]] = {}
+    unmatched: list[str] = []
+    matched = 0
+    for names in groups.values():
+        mapped: list[str] = []
+        for name in names:
+            mapped = map_recorded(name, demap, direct)
+            if mapped:
+                break
         if mapped:
             matched += 1
-            mangled_by_name[name] = mapped
+            for name in names:
+                mangled_by_name[name] = mapped
+        else:
+            unmatched.extend(names)
 
-    total = len(recorded_nca)
+    total = len(groups)
     pct = (matched / total) if total else 0.0
     print(
-        f"cg_order: files={len(files)} recorded_nca={total} matched={matched} "
+        f"cg_order: files={len(files)} recorded_nca={total} "
+        f"recorded_raw={len(recorded_nca)} matched={matched} "
         f"pct={pct * 100:.2f}% unresolved_frames={unresolved} "
         f"min_match={args.min_match * 100:.0f}%"
     )
@@ -270,6 +343,15 @@ def main() -> int:
             "for a binary whose symbols diverge from the profile",
             file=sys.stderr,
         )
+        samples = sorted(unmatched, key=lambda name: (-costs.get(name, 0), name))[:50]
+        print(
+            f"cg_order: {len(unmatched)} unmatched recorded name(s) "
+            f"({total - matched} distinct normalized); "
+            f"top {len(samples)} by cost:",
+            file=sys.stderr,
+        )
+        for sample in samples:
+            print(f"cg_order: unmatched cost={costs.get(sample, 0)} {sample}", file=sys.stderr)
         return 1
 
     def phase_names(profile_arg: str) -> set[str]:

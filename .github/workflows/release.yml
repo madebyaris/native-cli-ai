@@ -45,6 +45,11 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # P2.1 ordering gate (cg_order.py): guards the aarch64 symbol-match
+      # regression where callgrind recursion variants inflated recorded_nca.
+      - name: Unit tests (cg_order.py)
+        run: python3 -m unittest discover -s scripts/release/build -p 'test_*.py' -v
+
   build:
     needs: ci-check
     strategy:
