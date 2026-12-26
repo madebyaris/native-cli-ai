@@ -24,8 +24,12 @@ impl FileLedger {
 
     /// Remember `content` as the current state of `path`.
     pub fn record(&self, path: &Path, content: &str) {
+        self.record_hash(path, hash_content(content));
+    }
+
+    /// Remember a precomputed content hash for `path`.
+    pub fn record_hash(&self, path: &Path, hash: u64) {
         let key = resolve(path);
-        let hash = hash_content(content);
         self.lock().insert(key, hash);
     }
 
@@ -105,10 +109,18 @@ fn resolve(path: &Path) -> PathBuf {
     }
 }
 
-fn hash_content(content: &str) -> u64 {
+pub(crate) fn hash_content(content: &str) -> u64 {
+    hash_bytes(content.as_bytes())
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    hasher.write(content.as_bytes());
+    hasher.write(bytes);
     hasher.finish()
+}
+
+pub(crate) fn hasher() -> DefaultHasher {
+    DefaultHasher::new()
 }
 
 #[cfg(test)]

@@ -49,9 +49,49 @@ use ratatui::{
 };
 use std::io::stdout;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
+
+enum UiWake {
+    Input(Event),
+    State,
+}
+
+struct TuiWorkerGuard {
+    input_stop: Arc<AtomicBool>,
+    input_pause: Arc<AtomicBool>,
+    version_tx: tokio::sync::watch::Sender<u64>,
+    input_thread: Option<std::thread::JoinHandle<()>>,
+    state_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn wait_for_input_pause(paused: &AtomicBool, timeout: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while !paused.load(Ordering::SeqCst) {
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+impl Drop for TuiWorkerGuard {
+    fn drop(&mut self) {
+        self.input_pause.store(false, Ordering::Relaxed);
+        self.input_stop.store(true, Ordering::Relaxed);
+        let _ = self.version_tx.send(u64::MAX);
+        if let Some(handle) = self.input_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.state_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum TuiCmd {
@@ -252,6 +292,71 @@ pub fn run_blocking(
     let mut workspace_files = vec!["Indexing workspace…".to_string()];
     let mut workspace_files_indexing = true;
 
+    // Event-driven wakeups: terminal input and state-version changes both
+    // interrupt the wait, so streamed tokens are not held until a poll timeout.
+    let (wake_tx, wake_rx) = mpsc::channel::<UiWake>();
+    let input_stop = Arc::new(AtomicBool::new(false));
+    let input_pause = Arc::new(AtomicBool::new(false));
+    let input_paused = Arc::new(AtomicBool::new(false));
+    let input_stop_thread = input_stop.clone();
+    let input_pause_thread = input_pause.clone();
+    let input_paused_thread = input_paused.clone();
+    let input_tx = wake_tx.clone();
+    let input_thread = std::thread::spawn(move || {
+        while !input_stop_thread.load(Ordering::Relaxed) {
+            if input_pause_thread.load(Ordering::SeqCst) {
+                input_paused_thread.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(8));
+                continue;
+            }
+            input_paused_thread.store(false, Ordering::SeqCst);
+            match poll(Duration::from_millis(8)) {
+                Ok(true) => {
+                    // The editor may have claimed the terminal while poll waited.
+                    // Leave the key queued for the editor instead of reading it here.
+                    if input_pause_thread.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    match read() {
+                        Ok(ev) => {
+                            if input_tx.send(UiWake::Input(ev)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    let state_stop = input_stop.clone();
+    let state_tx = wake_tx.clone();
+    let mut state_version_rx = version_rx.clone();
+    let state_thread = std::thread::spawn(move || {
+        while !state_stop.load(Ordering::Relaxed) {
+            match state_version_rx.has_changed() {
+                Ok(true) => {
+                    let _ = state_version_rx.borrow_and_update();
+                    if state_tx.send(UiWake::State).is_err() {
+                        break;
+                    }
+                }
+                Ok(false) => std::thread::sleep(Duration::from_millis(4)),
+                Err(_) => break,
+            }
+        }
+    });
+    drop(wake_tx);
+    let _worker_guard = TuiWorkerGuard {
+        input_stop: input_stop.clone(),
+        input_pause: input_pause.clone(),
+        version_tx: version_tx.clone(),
+        input_thread: Some(input_thread),
+        state_thread: Some(state_thread),
+    };
+
     if show_run_banner && let Ok(mut g) = state.lock() {
         g.blocks.push(DisplayBlock::System(
             "Interactive run — type a message, Tab cycles agent profile, Ctrl+P opens commands."
@@ -274,6 +379,8 @@ pub fn run_blocking(
             .map(|g| g.terminal_requested && !g.terminal_released)
             .unwrap_or(false);
         if release {
+            input_pause.store(true, Ordering::SeqCst);
+            wait_for_input_pause(&input_paused, Duration::from_millis(50));
             restore_terminal();
             if let Ok(mut g) = state.lock() {
                 g.terminal_released = true;
@@ -294,6 +401,7 @@ pub fn run_blocking(
             while poll(Duration::from_millis(0)).unwrap_or(false) {
                 let _ = read();
             }
+            while wake_rx.try_recv().is_ok() {}
             terminal.clear()?;
             last_rendered_version = 0;
             last_rendered_size = (0, 0);
@@ -301,6 +409,8 @@ pub fn run_blocking(
                 g.terminal_released = false;
                 g.mark_dirty();
             }
+            input_paused.store(false, Ordering::SeqCst);
+            input_pause.store(false, Ordering::SeqCst);
         }
         if workspace_files_indexing && let Ok(files) = workspace_files_rx.try_recv() {
             workspace_files = files;
@@ -319,6 +429,9 @@ pub fn run_blocking(
             applied_mouse_capture = wanted_mouse_capture;
         }
         let version_changed = version_rx.has_changed().unwrap_or(false);
+        if version_changed {
+            let _ = version_rx.borrow_and_update();
+        }
         {
             let mut g = state.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
             if g.should_exit {
@@ -1784,9 +1897,7 @@ pub fn run_blocking(
             }
         }
 
-        // Adaptive poll: quick ticks (~66ms) while the agent is busy or
-        // streaming so the spinner stays lively; otherwise 250ms to keep
-        // idle CPU <1% per the research doc.
+        // Wait for input, a state update, or the animation/idle deadline.
         let poll_ms = {
             let g = state.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
             if matches!(
@@ -1796,13 +1907,21 @@ pub fn run_blocking(
                     | BusyState::ToolRunning
                     | BusyState::ApprovalPending
             ) {
-                66u64
+                16u64
             } else {
                 250u64
             }
         };
-        if poll(Duration::from_millis(poll_ms))? {
-            let ev = read()?;
+        let wake = match wake_rx.recv_timeout(Duration::from_millis(poll_ms)) {
+            Ok(wake) => wake,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let ev = match wake {
+            UiWake::State => continue,
+            UiWake::Input(ev) => ev,
+        };
+        {
             let mut g = state.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
             // Any user input triggers a redraw on the next tick (typing, mouse,
             // resize, etc). This avoids having to sprinkle `mark_dirty()` through
@@ -3130,6 +3249,21 @@ pub fn run_blocking(
     restore_terminal();
     let _ = execute!(stdout(), MoveToColumn(0));
     Ok(())
+}
+
+#[cfg(test)]
+mod input_pause_tests {
+    use super::wait_for_input_pause;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn editor_handoff_waits_until_the_input_thread_acknowledges_pause() {
+        let paused = AtomicBool::new(false);
+        assert!(!wait_for_input_pause(&paused, Duration::from_millis(5)));
+        paused.store(true, Ordering::SeqCst);
+        assert!(wait_for_input_pause(&paused, Duration::from_millis(5)));
+    }
 }
 
 #[cfg(test)]

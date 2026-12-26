@@ -64,8 +64,22 @@ impl ToolExecutor for InvokeSkillTool {
             };
         }
 
-        let skills = match SkillCatalog::discover(&self.workspace_root, &self.skill_directories) {
-            Ok(s) => s,
+        let workspace_root = self.workspace_root.clone();
+        let skill_directories = self.skill_directories.clone();
+        let skills = match tokio::task::spawn_blocking(move || {
+            SkillCatalog::discover(&workspace_root, &skill_directories)
+        })
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return ToolResult {
+                    call_id: call.id.clone(),
+                    success: false,
+                    output: String::new(),
+                    error: Some(format!("Failed to discover skills: {e}")),
+                };
+            }
             Err(e) => {
                 return ToolResult {
                     call_id: call.id.clone(),

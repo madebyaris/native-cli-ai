@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
-const FLUSH_BYTES: usize = 256;
+const FLUSH_BYTES: usize = 1024;
 /// `@file` mentions in an ACP prompt are inlined like the TUI does, but one
 /// huge binary must not become the whole context.
 const MAX_LINKED_FILE_BYTES: u64 = 512 * 1024;
@@ -146,8 +146,10 @@ impl SessionSlot {
             *self.model_catalog.lock().await = saved;
             return;
         }
-        let fetch = nca_runtime::model_limits_api::fetch_provider_model_ids(&config);
-        if let Ok(ids) = tokio::time::timeout(wait, fetch).await
+        // Built-in MiniMax ids are local. Other providers refresh in the
+        // background so session/new does not wait on the network.
+        let ids = nca_runtime::model_limits_api::fetch_provider_model_ids(&config);
+        if let Ok(ids) = tokio::time::timeout(wait.min(Duration::from_millis(15)), ids).await
             && !ids.is_empty()
         {
             *self.model_catalog.lock().await = ids;
@@ -799,12 +801,21 @@ impl PumpState {
         }
         match event {
             AgentEvent::TokensStreamed { delta } => {
+                let first = !self.saw_token;
                 self.text.push_str(&delta);
                 self.saw_token = true;
-                if self.text.len() >= FLUSH_BYTES {
+                if first || self.text.len() >= FLUSH_BYTES {
                     self.flush();
-                    self.deadline = None;
-                    self.log.write().await;
+                    // Persist the first token immediately so a crash or stall
+                    // cannot lose it, and keep the 16 ms deadline for later chunks.
+                    if should_persist_streamed_text(first, self.text.len()) {
+                        self.log.write().await;
+                    }
+                    if first {
+                        self.deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
+                    } else {
+                        self.deadline = None;
+                    }
                 } else if self.deadline.is_none() {
                     self.deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
                 }
@@ -1021,6 +1032,10 @@ fn spawn_event_pump(
     })
 }
 
+fn should_persist_streamed_text(first: bool, buffered: usize) -> bool {
+    first || buffered >= FLUSH_BYTES
+}
+
 fn flush(
     cx: &ConnectionTo<Client>,
     session_id: &SessionId,
@@ -1231,6 +1246,13 @@ mod tests {
         assert!(
             matches!(&events[2].event, AgentEvent::TokensStreamed { delta } if delta == "again")
         );
+    }
+
+    #[test]
+    fn first_streamed_token_is_written_to_the_event_log_immediately() {
+        assert!(should_persist_streamed_text(true, 1));
+        assert!(!should_persist_streamed_text(false, 8));
+        assert!(should_persist_streamed_text(false, FLUSH_BYTES));
     }
 
     fn sample_question(allow_custom: bool) -> InteractiveQuestionPayload {

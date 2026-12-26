@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use nca_common::tool::{ToolCall, ToolDefinition, ToolResult};
+use tokio::io::AsyncReadExt;
 
-use super::ledger::FileLedger;
+use super::ledger::{self, FileLedger};
 use super::{MAX_TOOL_OUTPUT_CHARS, ToolExecutor};
 
 /// Lines returned per call when `end_line` is omitted.
@@ -83,15 +84,10 @@ impl ToolExecutor for ReadFileTool {
             _ => return failure(call, "Path is outside the workspace"),
         };
 
-        let content = match tokio::fs::read_to_string(&canonical).await {
-            Ok(content) => content,
-            Err(e) => return failure(call, format!("Failed to read file: {e}")),
-        };
-
-        match read_window(&content, start_line, end_line) {
-            Ok(output) => {
+        match read_file_window(&canonical, start_line, end_line).await {
+            Ok((output, hash)) => {
                 // The whole file counts as read, even when only a range is returned.
-                self.ledger.record(&canonical, &content);
+                self.ledger.record_hash(&canonical, hash);
                 ToolResult {
                     call_id: call.id.clone(),
                     success: true,
@@ -99,7 +95,8 @@ impl ToolExecutor for ReadFileTool {
                     error: None,
                 }
             }
-            Err(message) => failure(call, format!("{path}: {message}")),
+            Err(ReadFileError::Io(e)) => failure(call, format!("Failed to read file: {e}")),
+            Err(ReadFileError::Window(message)) => failure(call, format!("{path}: {message}")),
         }
     }
 }
@@ -150,62 +147,219 @@ fn optional_line(input: &serde_json::Value, key: &str) -> Result<Option<usize>, 
     }
 }
 
-/// Cut `content` down to the requested lines, adding a header when it is only part of the file.
-/// The window also stops before the tool output cap, so the header's last line is accurate.
-/// `start_line` is at least 1 and `end_line`, when given, is not before it.
-fn read_window(
-    content: &str,
+enum ReadFileError {
+    Io(String),
+    Window(String),
+}
+
+/// Stream the file, hash every byte for the edit ledger, and keep only the requested window.
+async fn read_file_window(
+    path: &std::path::Path,
     start_line: usize,
     end_line: Option<usize>,
-) -> Result<String, String> {
-    let total = count_lines(content);
-    if total == 0 && start_line == 1 {
-        return Ok(String::new());
-    }
-    if start_line > total {
-        return Err(format!(
-            "start_line {start_line} is past the end of the file, which has {total} lines"
-        ));
-    }
+) -> Result<(String, u64), ReadFileError> {
+    use std::hash::Hasher;
 
-    let start_offset: usize = content
-        .split_inclusive('\n')
-        .take(start_line - 1)
-        .map(str::len)
-        .sum();
-    let max_lines = end_line.map_or(DEFAULT_WINDOW_LINES, |end| {
-        end.saturating_sub(start_line).saturating_add(1)
-    });
-    let budget = MAX_TOOL_OUTPUT_CHARS - HEADER_RESERVE_CHARS;
-
-    let mut end_offset = start_offset;
-    let mut shown = 0_usize;
-    let mut chars = 0_usize;
-    for line in content[start_offset..]
-        .split_inclusive('\n')
-        .take(max_lines)
-    {
-        let line_chars = line.chars().count();
-        // Always return at least one line, however long.
-        if shown > 0 && chars + line_chars > budget {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| ReadFileError::Io(e.to_string()))?;
+    let mut hasher = ledger::hasher();
+    let mut buf = vec![0_u8; 8192];
+    let mut pending = Vec::new();
+    let mut scan = WindowScan::new(start_line, end_line);
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| ReadFileError::Io(e.to_string()))?;
+        if n == 0 {
             break;
         }
-        chars += line_chars;
-        end_offset += line.len();
-        shown += 1;
+        hasher.write(&buf[..n]);
+        pending.extend_from_slice(&buf[..n]);
+        match std::str::from_utf8(&pending) {
+            Ok(text) => {
+                scan.push_text(text);
+                pending.clear();
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    let text = std::str::from_utf8(&pending[..valid])
+                        .map_err(|e| ReadFileError::Io(e.to_string()))?;
+                    scan.push_text(text);
+                    pending.drain(..valid);
+                }
+                if error.error_len().is_some() {
+                    return Err(ReadFileError::Io(
+                        "stream did not contain valid UTF-8".into(),
+                    ));
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(ReadFileError::Io(
+            "stream did not contain valid UTF-8".into(),
+        ));
+    }
+    let output = scan.finish().map_err(ReadFileError::Window)?;
+    Ok((output, hasher.finish()))
+}
+
+struct WindowScan {
+    start_line: usize,
+    max_lines: usize,
+    budget: usize,
+    total: usize,
+    shown: usize,
+    chars: usize,
+    window: String,
+    carry: String,
+    saw_bytes: bool,
+    pending_discarded_line: bool,
+    carry_truncated: bool,
+    carry_chars: usize,
+}
+
+impl WindowScan {
+    fn new(start_line: usize, end_line: Option<usize>) -> Self {
+        Self {
+            start_line,
+            max_lines: end_line.map_or(DEFAULT_WINDOW_LINES, |end| {
+                end.saturating_sub(start_line).saturating_add(1)
+            }),
+            budget: MAX_TOOL_OUTPUT_CHARS - HEADER_RESERVE_CHARS,
+            total: 0,
+            shown: 0,
+            chars: 0,
+            window: String::new(),
+            carry: String::new(),
+            saw_bytes: false,
+            pending_discarded_line: false,
+            carry_truncated: false,
+            carry_chars: 0,
+        }
     }
 
-    let last_line = start_line + shown - 1;
-    let window = &content[start_offset..end_offset];
-    if start_line == 1 && last_line == total {
-        return Ok(window.to_string());
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.saw_bytes = true;
+        let mut rest = text;
+        while let Some(idx) = rest.find('\n') {
+            let piece = &rest[..=idx];
+            rest = &rest[idx + 1..];
+            if self.keep_upcoming_line() {
+                self.push_carry(piece);
+                let line = std::mem::take(&mut self.carry);
+                self.carry_chars = 0;
+                self.push_line(&line);
+            } else {
+                self.carry.clear();
+                self.carry_chars = 0;
+                self.pending_discarded_line = false;
+                self.total += 1;
+            }
+        }
+        if !rest.is_empty() {
+            if self.keep_upcoming_line() {
+                self.push_carry(rest);
+            } else {
+                // Count the unfinished line later, but do not retain discarded bytes.
+                self.carry.clear();
+                self.carry_chars = 0;
+                self.pending_discarded_line = true;
+            }
+        }
     }
-    Ok(format!(
-        "[showing lines {start_line}-{last_line} of {total}. Pass start_line to continue.]\n{window}"
-    ))
+
+    fn keep_upcoming_line(&self) -> bool {
+        let next = self.total + 1;
+        next >= self.start_line && self.shown < self.max_lines
+    }
+
+    fn push_carry(&mut self, rest: &str) {
+        // A single line with no newline must not grow without bound. Keep enough
+        // characters for the output cap, then drop the rest of that line.
+        if self.carry_truncated {
+            return;
+        }
+        let cap = MAX_TOOL_OUTPUT_CHARS.saturating_mul(4);
+        if self.carry_chars >= cap {
+            self.carry_truncated = true;
+            return;
+        }
+        let room = cap - self.carry_chars;
+        for (taken, (idx, _)) in rest.char_indices().enumerate() {
+            if taken == room {
+                self.carry.push_str(&rest[..idx]);
+                self.carry_chars = cap;
+                self.carry_truncated = true;
+                return;
+            }
+        }
+        self.carry_chars += rest.chars().count();
+        self.carry.push_str(rest);
+    }
+
+    fn push_line(&mut self, line: &str) {
+        self.total += 1;
+        if self.total < self.start_line || self.shown >= self.max_lines {
+            return;
+        }
+        let line_chars = line.chars().count();
+        if self.shown > 0 && self.chars + line_chars > self.budget {
+            self.max_lines = self.shown;
+            return;
+        }
+        self.window.push_str(line);
+        if self.carry_truncated {
+            if !self.window.ends_with('\n') {
+                self.window.push('\n');
+            }
+            self.window
+                .push_str("[line truncated. Pass start_line to continue.]\n");
+            self.carry_truncated = false;
+        }
+        self.chars += line_chars;
+        self.shown += 1;
+    }
+
+    fn finish(mut self) -> Result<String, String> {
+        if !self.carry.is_empty() {
+            let last = std::mem::take(&mut self.carry);
+            self.carry_chars = 0;
+            self.push_line(&last);
+        } else if self.pending_discarded_line {
+            self.total += 1;
+        } else if !self.saw_bytes {
+            self.total = 0;
+        }
+        let total = if self.saw_bytes { self.total } else { 0 };
+        if total == 0 && self.start_line == 1 {
+            return Ok(String::new());
+        }
+        if self.start_line > total {
+            return Err(format!(
+                "start_line {} is past the end of the file, which has {total} lines",
+                self.start_line
+            ));
+        }
+        let last_line = self.start_line + self.shown.saturating_sub(1);
+        if self.start_line == 1 && last_line == total {
+            return Ok(self.window);
+        }
+        Ok(format!(
+            "[showing lines {}-{last_line} of {total}. Pass start_line to continue.]\n{}",
+            self.start_line, self.window
+        ))
+    }
 }
 
 /// Number of lines, counting a final line that lacks a trailing newline.
+#[cfg(test)]
 fn count_lines(content: &str) -> usize {
     let newlines = content.bytes().filter(|&byte| byte == b'\n').count();
     newlines + usize::from(!content.is_empty() && !content.ends_with('\n'))
@@ -396,6 +550,24 @@ mod tests {
                 .output
                 .starts_with("[showing lines 1-1 of 2. Pass start_line to continue.]\nxxx")
         );
+    }
+
+    #[tokio::test]
+    async fn single_line_without_newline_stays_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = "y".repeat(MAX_TOOL_OUTPUT_CHARS * 8);
+        std::fs::write(dir.path().join("one-line.txt"), &content).unwrap();
+
+        let result = read(&dir, serde_json::json!({ "path": "one-line.txt" })).await;
+
+        assert!(result.success, "{result:?}");
+        assert!(result.output.starts_with('y'));
+        assert!(
+            result
+                .output
+                .contains("[line truncated. Pass start_line to continue.]")
+        );
+        assert!(result.output.chars().count() <= MAX_TOOL_OUTPUT_CHARS * 4 + 80);
     }
 
     #[tokio::test]

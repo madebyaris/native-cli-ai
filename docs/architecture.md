@@ -52,7 +52,8 @@ native-cli-ai/
 │   │       ├── process.rs      # SandboxedProcess: workspace-confined execution
 │   │       ├── ipc.rs          # IpcServer / IpcClient over Unix socket
 │   │       ├── tmux.rs         # TmuxAdapter (Phase 3)
-│   │       └── session_store.rs # Persist / load sessions to disk
+│   │       ├── session_store.rs # Persist / load sessions to disk
+│   │       └── session_index.rs # Compact listing/resume metadata index
 │   │
 │   ├── cli/                # TUI shell, run/spawn control plane, streaming
 │   │   ├── Cargo.toml
@@ -348,6 +349,7 @@ Persistence is per-workspace under the product home:
 
 - `~/.local/share/ncacli/workspaces/<id>/sessions/*.json` stores session snapshots and conversation state.
 - `~/.local/share/ncacli/workspaces/<id>/sessions/*.events.jsonl` stores append-only event streams for replay and live attach.
+- `~/.local/share/ncacli/workspaces/<id>/sessions/sessions.idx` stores listing metadata so `nca sessions` and `-r` do not deserialize every conversation. Session JSON files remain authoritative.
 - Git worktrees remain under `<repo>/.nca/worktrees/` (repo-coupled).
 
 ### Lifecycle

@@ -40,6 +40,19 @@ impl NcaConfig {
 
     /// Load config for an explicit workspace root.
     pub fn load_for_workspace(workspace_root: &Path) -> Result<Self, ConfigError> {
+        let config = Self::load_for_workspace_readonly(workspace_root)?;
+
+        // Best-effort migrate legacy project/.nca and ~/.nca into the product home.
+        if let Err(err) = migrate_workspace_data_if_needed(workspace_root) {
+            tracing::warn!(error = %err, "workspace data migration skipped");
+        }
+
+        Ok(config)
+    }
+
+    /// Same merge order as [`Self::load_for_workspace`], without creating cache
+    /// directories or copying legacy data. Used by read-only CLI commands.
+    pub fn load_for_workspace_readonly(workspace_root: &Path) -> Result<Self, ConfigError> {
         let mut config = Self::default();
 
         if let Some(path) = global_config_path_for_load()
@@ -56,13 +69,17 @@ impl NcaConfig {
         }
 
         config.apply_env();
-
-        // Best-effort migrate legacy project/.nca and ~/.nca into the product home.
-        if let Err(err) = migrate_workspace_data_if_needed(workspace_root) {
-            tracing::warn!(error = %err, "workspace data migration skipped");
-        }
-
         Ok(config)
+    }
+
+    /// Load config without migrating workspace data.
+    pub fn load_readonly() -> Result<Self, ConfigError> {
+        let workspace_root = env::current_dir().map_err(|source| ConfigError::Io {
+            action: "read current directory",
+            path: PathBuf::from("."),
+            source,
+        })?;
+        Self::load_for_workspace_readonly(&workspace_root)
     }
 
     /// Load only the persisted global config file layered over defaults.
@@ -630,6 +647,39 @@ pub fn resolve_sessions_dir(config: &NcaConfig, workspace_root: &Path) -> PathBu
             .unwrap_or_else(|_| workspace_root.join(".nca").join("sessions"));
     }
     workspace_root.join(configured)
+}
+
+/// Resolve the sessions directory for a read-only command.
+///
+/// Prefer the product-home store. When that directory is missing or empty and
+/// the legacy `<workspace>/.nca/sessions` store still has files, read the
+/// legacy location without migrating.
+pub fn resolve_sessions_dir_for_read(config: &NcaConfig, workspace_root: &Path) -> PathBuf {
+    let primary = resolve_sessions_dir(config, workspace_root);
+    if sessions_dir_has_json(&primary) {
+        return primary;
+    }
+    // Legacy fallback applies only to the default store. A custom history_dir
+    // must keep using the configured location even when it is empty.
+    if config.session.history_dir == Path::new(".nca/sessions") {
+        let legacy = workspace_root.join(".nca").join("sessions");
+        if legacy != primary && sessions_dir_has_json(&legacy) {
+            return legacy;
+        }
+    }
+    primary
+}
+
+fn sessions_dir_has_json(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.ends_with(".json"))
+    })
 }
 
 /// Per-workspace REPL command history under the product home.
@@ -2590,6 +2640,35 @@ mod tests {
     }
 
     #[test]
+    fn readonly_custom_history_dir_ignores_legacy_sessions() {
+        let home = tempfile::tempdir().expect("home");
+        let ws = tempfile::tempdir().expect("ws");
+        let _guard = EnvGuard::set(&[("NCA_HOME", Some(home.path().to_str().unwrap()))]);
+        let legacy = ws.path().join(".nca/sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("legacy.json"), "{}").unwrap();
+
+        let mut config = NcaConfig::default();
+        config.session.history_dir = PathBuf::from("custom-sessions");
+        let resolved = resolve_sessions_dir_for_read(&config, ws.path());
+        assert_eq!(resolved, ws.path().join("custom-sessions"));
+    }
+
+    #[test]
+    fn readonly_default_history_dir_falls_back_to_legacy_sessions() {
+        let home = tempfile::tempdir().expect("home");
+        let ws = tempfile::tempdir().expect("ws");
+        let _guard = EnvGuard::set(&[("NCA_HOME", Some(home.path().to_str().unwrap()))]);
+        let legacy = ws.path().join(".nca/sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("legacy.json"), "{}").unwrap();
+
+        let config = NcaConfig::default();
+        let resolved = resolve_sessions_dir_for_read(&config, ws.path());
+        assert_eq!(resolved, legacy);
+    }
+
+    #[test]
     fn recordings_default_to_the_project_data_folder() {
         let home = tempfile::tempdir().expect("home");
         let ws = tempfile::tempdir().expect("ws");
@@ -2646,6 +2725,22 @@ mod tests {
         assert!(resolve_memory_path(&NcaConfig::default(), ws.path()).exists());
         // Legacy left in place
         assert!(legacy.join("s1.json").exists());
+    }
+
+    #[test]
+    fn migrate_runs_for_a_workspace_that_is_not_the_process_cwd() {
+        let home = tempfile::tempdir().expect("home");
+        let ws = tempfile::tempdir().expect("ws");
+        let _guard = EnvGuard::set(&[("NCA_HOME", Some(home.path().to_str().unwrap()))]);
+
+        let legacy = ws.path().join(".nca/sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("away.json"), "{}").unwrap();
+        let migrated = migrate_workspace_data_if_needed(ws.path());
+
+        assert!(migrated.expect("migrate"));
+        let dest = resolve_sessions_dir(&NcaConfig::default(), ws.path());
+        assert!(dest.join("away.json").exists());
     }
 
     #[test]

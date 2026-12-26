@@ -932,6 +932,59 @@ fn delete_session_works_in_a_fresh_process_without_listing() {
 }
 
 #[test]
+fn list_remembers_sessions_beyond_the_response_cap() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    let history = workspace.path().join("custom-sessions");
+    std::fs::create_dir_all(&history).expect("history dir");
+    write_workspace_config_with(
+        workspace.path(),
+        "http://127.0.0.1:1",
+        &format!("\n[session]\nhistory_dir = \"{}\"\n", history.display()),
+    );
+
+    let workspace_path = workspace.path().canonicalize().expect("workspace path");
+    for index in 0..101 {
+        let id = format!("sess-{index:03}");
+        let stamp = format!("2026-01-01T00:{:02}:{:02}Z", index / 60, index % 60);
+        let body = json!({
+            "meta": {
+                "id": id,
+                "created_at": stamp,
+                "updated_at": stamp,
+                "workspace": workspace_path,
+                "model": "m",
+                "status": "completed"
+            },
+            "messages": [],
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "estimated_cost_usd": 0.0
+        });
+        std::fs::write(history.join(format!("{id}.json")), body.to_string()).expect("session");
+    }
+
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+    client.initialize();
+    let listed = client.request("session/list", json!({"cwd": workspace.path()}));
+    let sessions = listed["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 100, "list response should stay capped");
+    assert!(
+        !sessions
+            .iter()
+            .any(|session| session["sessionId"] == "sess-000"),
+        "oldest session should be outside the capped response: {listed}"
+    );
+
+    let deleted = client.request("session/delete", json!({"sessionId": "sess-000"}));
+    assert!(deleted.is_object(), "delete response: {deleted}");
+    assert!(
+        !history.join("sess-000.json").exists(),
+        "oldest custom-history session was not deleted"
+    );
+}
+
+#[test]
 fn compaction_updates_are_sent_when_the_client_supports_them() {
     let workspace = TempDir::new().expect("workspace");
     let home = TempDir::new().expect("home");

@@ -1,6 +1,8 @@
 use nca_common::config::{PermissionMode, nca_product_home, user_home_dir};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
 pub struct Skill {
@@ -31,6 +33,26 @@ pub struct SkillCatalog;
 
 impl SkillCatalog {
     pub fn discover(
+        workspace_root: &Path,
+        skill_directories: &[PathBuf],
+    ) -> Result<Vec<Skill>, String> {
+        let key = skill_cache_key(workspace_root, skill_directories);
+        if let Some(cached) = skill_cache().lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(cached_key, _)| cached_key == &key)
+                .map(|(_, skills)| skills.clone())
+        }) {
+            return Ok(cached);
+        }
+        let skills = Self::discover_uncached(workspace_root, skill_directories)?;
+        if let Ok(mut guard) = skill_cache().lock() {
+            *guard = Some((key, skills.clone()));
+        }
+        Ok(skills)
+    }
+
+    fn discover_uncached(
         workspace_root: &Path,
         skill_directories: &[PathBuf],
     ) -> Result<Vec<Skill>, String> {
@@ -129,6 +151,76 @@ impl SkillCatalog {
             unknown.join(", "),
             available.join(", ")
         ))
+    }
+}
+
+type SkillCache = Option<(String, Vec<Skill>)>;
+
+fn skill_cache() -> &'static Mutex<SkillCache> {
+    static CACHE: OnceLock<Mutex<SkillCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn skill_cache_key(workspace_root: &Path, skill_directories: &[PathBuf]) -> String {
+    let mut key = workspace_root.display().to_string();
+    append_stamp(&mut key, workspace_root);
+    append_stamp(&mut key, &workspace_root.join("AGENTS.md"));
+    if let Some(product) = nca_product_home() {
+        append_tree_stamp(&mut key, &product.join("skills"));
+    }
+    if let Some(home) = user_home_dir() {
+        append_tree_stamp(&mut key, &home.join(".nca/skills"));
+        append_tree_stamp(&mut key, &home.join(".claude/skills"));
+    }
+    for dir in skill_directories {
+        let path = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            workspace_root.join(dir)
+        };
+        append_tree_stamp(&mut key, &path);
+    }
+    key
+}
+
+fn append_stamp(key: &mut String, path: &Path) {
+    key.push('|');
+    key.push_str(&path.display().to_string());
+    if let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified())
+        && let Ok(age) = modified.duration_since(SystemTime::UNIX_EPOCH)
+    {
+        key.push('@');
+        key.push_str(&age.as_nanos().to_string());
+    }
+}
+
+fn append_tree_stamp(key: &mut String, root: &Path) {
+    append_stamp(key, root);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        // Discovery reads only immediate children and `<child>/SKILL.md`, and it
+        // does not follow directory symlinks.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        append_stamp(key, &path);
+        key.push('#');
+        key.push_str(&meta.len().to_string());
+        if meta.is_dir() {
+            let skill_file = path.join("SKILL.md");
+            append_stamp(key, &skill_file);
+            if let Ok(skill_meta) = std::fs::symlink_metadata(&skill_file) {
+                key.push('#');
+                key.push_str(&skill_meta.len().to_string());
+            }
+        }
     }
 }
 
@@ -981,5 +1073,66 @@ Component management and styling...
         assert!(error.contains("Unknown skill name(s): not-real"));
         assert!(error.contains("Available skills:"));
         assert!(error.contains("review"));
+    }
+
+    #[test]
+    fn skill_cache_invalidates_when_an_existing_skill_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join(".nca/skills/review");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_file = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_file,
+            "---\nname: Review\ncommand: review\ndescription: first\n---\nOne.\n",
+        )
+        .unwrap();
+
+        let first = SkillCatalog::discover(dir.path(), &[PathBuf::from(".nca/skills")]).unwrap();
+        let first_review = first
+            .iter()
+            .find(|skill| skill.command == "review")
+            .expect("review skill");
+        assert_eq!(first_review.description.as_deref(), Some("first"));
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &skill_file,
+            "---\nname: Review\ncommand: review\ndescription: second\n---\nTwo.\n",
+        )
+        .unwrap();
+
+        let second = SkillCatalog::discover(dir.path(), &[PathBuf::from(".nca/skills")]).unwrap();
+        let second_review = second
+            .iter()
+            .find(|skill| skill.command == "review")
+            .expect("review skill");
+        assert_eq!(second_review.description.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn skill_cache_sees_a_skill_added_under_a_product_root() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("NCA_HOME");
+        unsafe { std::env::set_var("NCA_HOME", home.path()) };
+
+        let first = SkillCatalog::discover(workspace.path(), &[]).unwrap();
+        assert!(first.iter().all(|skill| skill.command != "cached-skill"));
+
+        let skill_dir = home.path().join("skills/cached-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Cached\ncommand: cached-skill\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let second = SkillCatalog::discover(workspace.path(), &[]).unwrap();
+        match previous {
+            Some(value) => unsafe { std::env::set_var("NCA_HOME", value) },
+            None => unsafe { std::env::remove_var("NCA_HOME") },
+        }
+        assert!(second.iter().any(|skill| skill.command == "cached-skill"));
     }
 }
