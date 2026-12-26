@@ -15,6 +15,7 @@
   <a href="#whats-new-in-0720">What's new</a> ·
   <a href="#commands">Commands</a> ·
   <a href="#providers">Providers</a> ·
+  <a href="#performance">Performance</a> ·
   <a href="#documentation">Docs</a>
 </p>
 
@@ -369,9 +370,47 @@ nca stores session, memory, and cache data under the product home: `$NCA_HOME`, 
 
 The full list is in [Configuration](docs/documentation/configuration.md).
 
-## Speed and memory
+## Performance
 
-`nca` is built to stay fast, low-memory, and token-efficient across both CLI and ACP workloads:
+`nca` is built to stay fast, low-memory, and token-efficient across both CLI and ACP workloads. The verified `v0.72.0` benchmarks come first, followed by the earlier `v0.71.0` comparisons; test hardware and conditions are stated for each benchmark.
+
+### 10,000-session listing and resume
+
+*macOS M5 Pro virtual, 6 cores, 10 GiB RAM, release build.*
+
+| Measure | Before | `v0.72.0` |
+|---|---|---|
+| `nca sessions --json` (10k sessions) | 283 ms | **7.1 ms** unchanged / **8.1 ms** after save |
+| `nca sessions --json --limit 1` (newest / `-r` path) | 282 ms | **4.4 ms** |
+| ACP `session/list` (in-process, 10k sessions) | — | **4.0 ms** |
+| Fresh CLI max RSS (10k sessions) | 33.5 MB | **11.4 MB** (-66%) |
+
+### Instant `session/new` (zero network wait)
+
+*macOS M5 Pro virtual.*
+
+| Measure | Provider condition | Before | `v0.72.0` |
+|---|---|---|---|
+| `session/new` phase | Slow provider (`300 ms`) | 310 ms | **1.1–1.3 ms** |
+| `session/new` phase | Hung provider (`12 s`) | 12,023 ms | **1.1–1.3 ms** |
+
+### Streaming hot path
+
+*macOS M5 Pro virtual.*
+
+| Measure | Before | `v0.72.0` |
+|---|---|---|
+| 20,000 chunks @ 0.2 ms CPU | 0.45 s | **0.13 s** (-71%) |
+| Slow-model chunk-to-editor median latency | 18.31 ms | **0.15 ms** |
+
+### Low Linux memory footprint
+
+*Linux x86_64 release build with link-time ordering.*
+
+| Measure | Before | `v0.72.0` |
+|---|---|---|
+| Fresh-session RSS | 10.19 MB | **6.48 MB** (-36%) |
+| Fresh-session PSS | — | **4.65 MB** (-44%) |
 
 ### ACP resource benchmarks (local fake model server, median of 5 release runs)
 
