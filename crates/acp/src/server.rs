@@ -358,34 +358,30 @@ impl AcpServer {
             None => canonicalize(&std::env::current_dir().map_err(|e| e.to_string())?)?,
         };
         let store = self.store(&cwd).await;
-        let ids = store.list().await.map_err(|e| e.to_string())?;
-        let mut sessions = Vec::new();
-        for id in ids {
-            let Ok(snapshot) = store.load_snapshot(&id).await else {
-                continue;
-            };
-            if canonicalize(&snapshot.workspace).ok() != Some(cwd.clone()) {
-                continue;
-            }
-            sessions.push((
-                snapshot.updated_at,
+        let (snapshots, _) = tokio::task::spawn_blocking(move || store.list_snapshots_sync())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        // Newest first already. Resolving a path costs several system calls, so only do it for
+        // sessions saved under another spelling of this workspace.
+        let sessions: Vec<_> = snapshots
+            .into_iter()
+            .filter(|snapshot| {
+                snapshot.workspace == cwd
+                    || canonicalize(&snapshot.workspace).is_ok_and(|path| path == cwd)
+            })
+            .take(100)
+            .map(|snapshot| {
                 SessionInfo::new(snapshot.id, cwd.clone())
                     .title(snapshot.title)
-                    .updated_at(Some(snapshot.updated_at.to_rfc3339())),
-            ));
+                    .updated_at(Some(snapshot.updated_at.to_rfc3339()))
+            })
+            .collect();
+        let mut known = self.known_sessions.lock().await;
+        for info in &sessions {
+            known.insert(info.session_id.0.to_string(), cwd.clone());
         }
-        {
-            let mut known = self.known_sessions.lock().await;
-            for (_, info) in &sessions {
-                known.insert(info.session_id.0.to_string(), cwd.clone());
-            }
-        }
-        sessions.sort_by_key(|(updated_at, _)| std::cmp::Reverse(*updated_at));
-        Ok(sessions
-            .into_iter()
-            .map(|(_, info)| info)
-            .take(100)
-            .collect())
+        Ok(sessions)
     }
 
     pub async fn set_mode(

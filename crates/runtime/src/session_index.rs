@@ -7,36 +7,45 @@
 use nca_common::session::{SessionMeta, SessionSnapshot};
 use nca_common::todo::AgentTodo;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 const INDEX_FILE: &str = "sessions.idx";
-const LATEST_FILE: &str = "latest.idx";
 const LOCK_FILE: &str = "sessions.idx.lock";
 
-/// On-disk index of session snapshots, ordered by the writer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A stamp proves nothing about a write that lands within the clock step in which it was taken.
+/// Rows read this soon after their file changed are read again next time. Git treats its index
+/// the same way: <https://git-scm.com/docs/racy-git>.
+const SETTLE_NS: u64 = 20_000_000;
+
+/// Derived data, kept by readers: a save never touches it, and the next listing reads again only
+/// the files that changed. Losing it costs one full listing.
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct SessionIndexFile {
     version: u32,
-    file_count: usize,
-    sessions: Vec<SessionSnapshot>,
-    #[serde(default)]
-    unreadable: Vec<String>,
-    #[serde(default)]
-    stamps: Vec<FileStamp>,
+    rows: Vec<IndexRow>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct FileStamp {
+#[derive(Debug, Serialize, Deserialize)]
+struct IndexRow {
     id: String,
-    modified_ns: u128,
-    changed_ns: u128,
+    stamp: FileStamp,
+    settled: bool,
+    /// `None` when the session file could not be read. Boxed so that rows are cheap to move.
+    snapshot: Option<Box<SessionSnapshot>>,
+}
+
+/// The change time cannot be set by a program, so a file with the same stamp was not written to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct FileStamp {
+    inode: u64,
     len: u64,
-    /// Hash of the file prefix. Session metadata sits at the front of the JSON,
-    /// so this catches same-size in-place edits when timestamps do not move.
-    prefix_hash: u64,
+    modified_ns: u64,
+    changed_ns: u64,
 }
 
 /// Snapshot fields read from a session file without building `messages`.
@@ -89,134 +98,14 @@ pub fn read_snapshot_file(path: &Path) -> Result<SessionSnapshot, String> {
     Ok(saved.into_snapshot())
 }
 
-/// Load snapshots from the index, rebuilding when the index is missing or stale.
+/// Snapshots of every saved session, newest first, and the ids of files that cannot be read.
 pub fn load_snapshots(sessions_dir: &Path) -> Result<(Vec<SessionSnapshot>, Vec<String>), String> {
-    if !sessions_dir.exists() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    match IndexLock::acquire(sessions_dir) {
-        Ok(_guard) => load_snapshots_locked(sessions_dir),
-        Err(_) => scan_snapshots(sessions_dir),
-    }
-}
-
-/// Latest session id by `updated_at`, using the index when it is valid.
-pub fn latest_session_id(sessions_dir: &Path) -> Result<Option<String>, String> {
-    if !sessions_dir.exists() {
-        return Ok(None);
-    }
-    match IndexLock::acquire(sessions_dir) {
-        Ok(_guard) => {
-            let ids = list_session_ids(sessions_dir)?;
-            if let Some(index) = read_index(sessions_dir)
-                && index_is_fresh(sessions_dir, &index, &ids)
-                && let Some(id) = read_latest_pointer(sessions_dir)
-                && newest_id(&index.sessions).as_deref() == Some(id.as_str())
-                && sessions_dir.join(format!("{id}.json")).is_file()
-            {
-                return Ok(Some(id));
-            }
-            let (snapshots, _) = load_snapshots_locked(sessions_dir)?;
-            Ok(newest_id(&snapshots))
-        }
-        Err(_) => {
-            let (snapshots, _) = scan_snapshots(sessions_dir)?;
-            Ok(newest_id(&snapshots))
-        }
-    }
-}
-
-/// Record or replace one snapshot after a successful session save.
-pub fn upsert_snapshot(sessions_dir: &Path, snapshot: SessionSnapshot) -> Result<(), String> {
-    fs::create_dir_all(sessions_dir).map_err(|e| e.to_string())?;
-    let _guard = IndexLock::acquire(sessions_dir)?;
-    let (mut snapshots, mut unreadable) = load_snapshots_locked(sessions_dir)?;
-    unreadable.retain(|id| id != &snapshot.id);
-    if let Some(existing) = snapshots.iter_mut().find(|item| item.id == snapshot.id) {
-        *existing = snapshot.clone();
-    } else {
-        snapshots.push(snapshot.clone());
-    }
-    snapshots.sort_by(|left, right| {
-        right
-            .updated_at
-            .cmp(&left.updated_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    write_index_locked(sessions_dir, &snapshots, &unreadable)?;
-    match newest_id(&snapshots) {
-        Some(id) => write_latest_locked(sessions_dir, &id)?,
-        None => {
-            let _ = fs::remove_file(sessions_dir.join(LATEST_FILE));
-        }
-    }
-    Ok(())
-}
-
-/// Drop one session from the index after delete.
-pub fn remove_snapshot(sessions_dir: &Path, session_id: &str) -> Result<(), String> {
-    if !sessions_dir.exists() {
-        return Ok(());
-    }
-    let _guard = IndexLock::acquire(sessions_dir)?;
-    let (mut snapshots, mut unreadable) = load_snapshots_locked(sessions_dir)?;
-    snapshots.retain(|item| item.id != session_id);
-    unreadable.retain(|id| id != session_id);
-    write_index_locked(sessions_dir, &snapshots, &unreadable)?;
-    if read_latest_pointer(sessions_dir).as_deref() == Some(session_id) {
-        match newest_id(&snapshots) {
-            Some(id) => write_latest_locked(sessions_dir, &id)?,
-            None => {
-                let _ = fs::remove_file(sessions_dir.join(LATEST_FILE));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn load_snapshots_locked(
-    sessions_dir: &Path,
-) -> Result<(Vec<SessionSnapshot>, Vec<String>), String> {
-    let ids = list_session_ids(sessions_dir)?;
-    if let Some(index) = read_index(sessions_dir)
-        && index_is_fresh(sessions_dir, &index, &ids)
-    {
-        return Ok((index.sessions, index.unreadable));
-    }
-    rebuild_locked(sessions_dir, &ids)
-}
-
-fn rebuild_locked(
-    sessions_dir: &Path,
-    ids: &[String],
-) -> Result<(Vec<SessionSnapshot>, Vec<String>), String> {
-    let scanned = scan_ids(sessions_dir, ids)?;
-    // A failed index write must not hide the live session files, and must not
-    // leave a half-written index in place of the previous one.
-    if write_index_locked(sessions_dir, &scanned.0, &scanned.1).is_ok()
-        && let Some(id) = newest_id(&scanned.0)
-    {
-        let _ = write_latest_locked(sessions_dir, &id);
-    }
-    Ok(scanned)
-}
-
-fn scan_snapshots(sessions_dir: &Path) -> Result<(Vec<SessionSnapshot>, Vec<String>), String> {
-    let ids = list_session_ids(sessions_dir)?;
-    scan_ids(sessions_dir, &ids)
-}
-
-fn scan_ids(
-    sessions_dir: &Path,
-    ids: &[String],
-) -> Result<(Vec<SessionSnapshot>, Vec<String>), String> {
-    let mut snapshots = Vec::with_capacity(ids.len());
+    let mut snapshots = Vec::new();
     let mut unreadable = Vec::new();
-    for id in ids {
-        let path = sessions_dir.join(format!("{id}.json"));
-        match read_snapshot_file(&path) {
-            Ok(snapshot) => snapshots.push(snapshot),
-            Err(_) => unreadable.push(id.clone()),
+    for row in current_rows(sessions_dir)? {
+        match row.snapshot {
+            Some(snapshot) => snapshots.push(snapshot),
+            None => unreadable.push(row.id),
         }
     }
     snapshots.sort_by(|left, right| {
@@ -225,136 +114,124 @@ fn scan_ids(
             .cmp(&left.updated_at)
             .then_with(|| left.id.cmp(&right.id))
     });
-    Ok((snapshots, unreadable))
+    unreadable.sort();
+    Ok((snapshots.into_iter().map(|row| *row).collect(), unreadable))
 }
 
-fn write_index_locked(
-    sessions_dir: &Path,
-    snapshots: &[SessionSnapshot],
-    unreadable: &[String],
-) -> Result<(), String> {
-    let file_count = list_session_ids(sessions_dir)?.len();
-    let payload = SessionIndexFile {
-        version: INDEX_VERSION,
-        file_count,
-        sessions: snapshots.to_vec(),
-        unreadable: unreadable.to_vec(),
-        stamps: collect_stamps(sessions_dir)?,
-    };
-    let json = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    atomic_write(&sessions_dir.join(INDEX_FILE), &json)
-}
-
-fn write_latest_locked(sessions_dir: &Path, session_id: &str) -> Result<(), String> {
-    atomic_write(&sessions_dir.join(LATEST_FILE), session_id.as_bytes())
-}
-
-fn read_latest_pointer(sessions_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(sessions_dir.join(LATEST_FILE)).ok()?;
-    let id = raw.trim();
-    if id.is_empty() {
-        None
-    } else {
-        Some(id.to_string())
-    }
-}
-
-fn read_index(sessions_dir: &Path) -> Option<SessionIndexFile> {
-    let json = fs::read(sessions_dir.join(INDEX_FILE)).ok()?;
-    serde_json::from_slice(&json).ok()
-}
-
-fn index_is_fresh(sessions_dir: &Path, index: &SessionIndexFile, ids: &[String]) -> bool {
-    index.version == INDEX_VERSION
-        && index.file_count == ids.len()
-        && index.sessions.len() + index.unreadable.len() == ids.len()
-        && stamps_match(sessions_dir, &index.stamps, ids)
-}
-
-fn collect_stamps(sessions_dir: &Path) -> Result<Vec<FileStamp>, String> {
-    let mut stamps = Vec::new();
-    for id in list_session_ids(sessions_dir)? {
-        if let Some(stamp) = file_stamp(sessions_dir, &id) {
-            stamps.push(stamp);
-        }
-    }
-    stamps.sort_by(|left, right| left.id.cmp(&right.id));
-    Ok(stamps)
-}
-
-fn stamps_match(sessions_dir: &Path, stamps: &[FileStamp], ids: &[String]) -> bool {
-    if stamps.len() != ids.len() {
-        return false;
-    }
-    let mut current = Vec::with_capacity(ids.len());
-    for id in ids {
-        let Some(stamp) = file_stamp(sessions_dir, id) else {
-            return false;
-        };
-        current.push(stamp);
-    }
-    current.sort_by(|left, right| left.id.cmp(&right.id));
-    current == stamps
-}
-
-fn file_stamp(sessions_dir: &Path, id: &str) -> Option<FileStamp> {
-    let path = sessions_dir.join(format!("{id}.json"));
-    let meta = fs::metadata(&path).ok()?;
-    let modified_ns = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    Some(FileStamp {
-        id: id.to_string(),
-        modified_ns,
-        changed_ns: file_changed_ns(&meta).unwrap_or(modified_ns),
-        len: meta.len(),
-        prefix_hash: prefix_hash(&path).unwrap_or(0),
-    })
-}
-
-fn prefix_hash(path: &Path) -> Option<u64> {
-    use std::io::Read;
-    let mut file = File::open(path).ok()?;
-    let mut buf = [0_u8; 2048];
-    let n = file.read(&mut buf).ok()?;
-    let mut hash = 0xcbf29ce484222325_u64;
-    for byte in &buf[..n] {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    Some(hash)
-}
-
-fn file_changed_ns(meta: &fs::Metadata) -> Option<u128> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let secs = meta.ctime() as u128;
-        let nanos = meta.ctime_nsec() as u128;
-        Some(secs.saturating_mul(1_000_000_000).saturating_add(nanos))
-    }
-    #[cfg(not(unix))]
-    {
-        meta.modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|age| age.as_nanos())
-    }
-}
-
-fn newest_id(snapshots: &[SessionSnapshot]) -> Option<String> {
-    snapshots
-        .iter()
+/// Latest session id by `updated_at`.
+pub fn latest_session_id(sessions_dir: &Path) -> Result<Option<String>, String> {
+    Ok(current_rows(sessions_dir)?
+        .into_iter()
+        .filter_map(|row| row.snapshot)
         .max_by(|left, right| {
             left.updated_at
                 .cmp(&right.updated_at)
                 .then_with(|| right.id.cmp(&left.id))
         })
-        .map(|snapshot| snapshot.id.clone())
+        .map(|snapshot| snapshot.id))
+}
+
+/// One row per session file, reading only the files whose stamp differs from the index.
+fn current_rows(sessions_dir: &Path) -> Result<Vec<IndexRow>, String> {
+    if !sessions_dir.exists() {
+        return Ok(Vec::new());
+    }
+    // Without the lock (a read-only directory) the index can still be used, just not updated.
+    let guard = IndexLock::acquire(sessions_dir);
+    let mut known: HashMap<String, IndexRow> = read_index(sessions_dir)
+        .into_iter()
+        .flat_map(|index| index.rows)
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    let mut rows = Vec::with_capacity(known.len());
+    let mut changed = false;
+    for entry in fs::read_dir(sessions_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let Some(id) = session_id_of(&entry.file_name()) else {
+            continue;
+        };
+        // The stamp is taken before the file is read, so a write in between shows up next time.
+        let now = nanos(SystemTime::now());
+        let Some(stamp) = file_stamp(&entry) else {
+            continue;
+        };
+        match known.remove(&id) {
+            Some(row) if row.settled && row.stamp == stamp => rows.push(row),
+            _ => {
+                changed = true;
+                rows.push(IndexRow {
+                    snapshot: read_snapshot_file(&entry.path()).ok().map(Box::new),
+                    settled: stamp.modified_ns.max(stamp.changed_ns) + SETTLE_NS < now,
+                    id,
+                    stamp,
+                });
+            }
+        }
+    }
+    // What is left in `known` belongs to deleted sessions.
+    if (changed || !known.is_empty()) && guard.is_ok() {
+        // The session files are the truth. A failed index write only makes the next listing slower.
+        let _ = write_index(sessions_dir, &rows);
+    }
+    Ok(rows)
+}
+
+fn write_index(sessions_dir: &Path, rows: &[IndexRow]) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Borrowed<'a> {
+        version: u32,
+        rows: &'a [IndexRow],
+    }
+    let json = serde_json::to_vec(&Borrowed {
+        version: INDEX_VERSION,
+        rows,
+    })
+    .map_err(|e| e.to_string())?;
+    atomic_write(&sessions_dir.join(INDEX_FILE), &json)
+}
+
+fn read_index(sessions_dir: &Path) -> Option<SessionIndexFile> {
+    let json = fs::read(sessions_dir.join(INDEX_FILE)).ok()?;
+    serde_json::from_slice(&json)
+        .ok()
+        .filter(|index: &SessionIndexFile| index.version == INDEX_VERSION)
+}
+
+fn nanos(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
+        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+    })
+}
+
+fn file_stamp(entry: &fs::DirEntry) -> Option<FileStamp> {
+    let mut meta = entry.metadata().ok()?;
+    if meta.file_type().is_symlink() {
+        meta = fs::metadata(entry.path()).ok()?;
+    }
+    let modified_ns = nanos(meta.modified().ok()?);
+    #[cfg(unix)]
+    let (inode, changed_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        let seconds = u64::try_from(meta.ctime()).unwrap_or(0);
+        let nanos = u64::try_from(meta.ctime_nsec()).unwrap_or(0);
+        (
+            meta.ino(),
+            seconds.saturating_mul(1_000_000_000).saturating_add(nanos),
+        )
+    };
+    #[cfg(not(unix))]
+    let (inode, changed_ns) = (0, modified_ns);
+    Some(FileStamp {
+        inode,
+        len: meta.len(),
+        modified_ns,
+        changed_ns,
+    })
+}
+
+fn session_id_of(file_name: &std::ffi::OsStr) -> Option<String> {
+    let id = file_name.to_str()?.strip_suffix(".json")?;
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 /// Session ids from `*.json` files. Index files do not use that suffix.
@@ -366,23 +243,15 @@ pub fn list_session_ids(sessions_dir: &Path) -> Result<Vec<String>, String> {
     let entries = fs::read_dir(sessions_dir).map_err(|e| e.to_string())?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
-        if let Some(name) = entry.file_name().to_str()
-            && let Some(id) = name.strip_suffix(".json")
-            && !id.is_empty()
-        {
-            ids.push(id.to_string());
-        }
+        ids.extend(session_id_of(&entry.file_name()));
     }
     Ok(ids)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = unique_tmp_path(path);
-    {
-        let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
-        file.write_all(bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-    }
+    // No fsync: a torn index fails to parse and is rebuilt.
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         e.to_string()
@@ -555,31 +424,81 @@ mod tests {
     }
 
     #[test]
-    fn upsert_and_delete_keep_latest_pointer() {
+    fn new_and_deleted_sessions_show_up_without_index_updates() {
         let dir = tempfile::tempdir().unwrap();
         write_session(dir.path(), "a", 10);
-        let snapshot = read_snapshot_file(&dir.path().join("a.json")).unwrap();
-        upsert_snapshot(dir.path(), snapshot).unwrap();
+        assert_eq!(latest_session_id(dir.path()).unwrap().as_deref(), Some("a"));
         write_session(dir.path(), "b", 30);
-        let snapshot = read_snapshot_file(&dir.path().join("b.json")).unwrap();
-        upsert_snapshot(dir.path(), snapshot).unwrap();
         assert_eq!(latest_session_id(dir.path()).unwrap().as_deref(), Some("b"));
         fs::remove_file(dir.path().join("b.json")).unwrap();
-        remove_snapshot(dir.path(), "b").unwrap();
         assert_eq!(latest_session_id(dir.path()).unwrap().as_deref(), Some("a"));
+        assert_eq!(load_snapshots(dir.path()).unwrap().0.len(), 1);
     }
 
     #[test]
-    fn stale_latest_pointer_does_not_resume_an_older_session() {
+    fn only_changed_files_are_read_again() {
         let dir = tempfile::tempdir().unwrap();
-        write_session(dir.path(), "older", 10);
-        write_session(dir.path(), "newer", 20);
-        let _ = load_snapshots(dir.path()).unwrap();
-        fs::write(dir.path().join(LATEST_FILE), "older").unwrap();
-        assert_eq!(
-            latest_session_id(dir.path()).unwrap().as_deref(),
-            Some("newer")
+        for index in 0..20 {
+            write_session(dir.path(), &format!("s{index}"), index);
+        }
+        std::thread::sleep(std::time::Duration::from_nanos(2 * SETTLE_NS));
+        load_snapshots(dir.path()).unwrap();
+        let rows = read_index(dir.path()).unwrap().rows;
+        assert!(rows.iter().all(|row| row.settled));
+
+        // Mark every row so that a row taken from the index can be told from one read again.
+        let mut marked = rows;
+        for row in &mut marked {
+            row.snapshot.as_mut().unwrap().title = Some("from the index".into());
+        }
+        write_index(dir.path(), &marked).unwrap();
+        write_session(dir.path(), "s7", 700);
+        let (snapshots, _) = load_snapshots(dir.path()).unwrap();
+        assert_eq!(snapshots[0].id, "s7");
+        assert_eq!(snapshots[0].title, None);
+        assert!(
+            snapshots[1..]
+                .iter()
+                .all(|snapshot| snapshot.title.is_some())
         );
+    }
+
+    /// Same length, same inode, modification time put back: only the change time differs.
+    #[cfg(unix)]
+    #[test]
+    fn edit_that_keeps_length_and_modification_time_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path(), "chat", 10);
+        let path = dir.path().join("chat.json");
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_nanos(2 * SETTLE_NS));
+        load_snapshots(dir.path()).unwrap();
+        // The cost sits behind the messages, far outside any fixed-size prefix.
+        let edited = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"total_output_tokens\":2", "\"total_output_tokens\":9");
+        fs::write(&path, edited).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            load_snapshots(dir.path()).unwrap().0[0].total_output_tokens,
+            9
+        );
+    }
+
+    /// Edits that land in the same clock step as the listing before them.
+    #[test]
+    fn rapid_edits_are_never_missed() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..300 {
+            write_session(dir.path(), "chat", 100 + round % 800);
+            let (snapshots, _) = load_snapshots(dir.path()).unwrap();
+            assert_eq!(snapshots[0].updated_at.timestamp(), 100 + round % 800);
+        }
     }
 
     #[test]

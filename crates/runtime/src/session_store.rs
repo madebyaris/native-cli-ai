@@ -42,9 +42,6 @@ impl SessionStore {
             .map_err(|e| SessionStoreError::Io(e.to_string()))?;
 
         std::fs::write(&path, json).map_err(|e| SessionStoreError::Io(e.to_string()))?;
-        session_index::upsert_snapshot(&self.sessions_dir, session.snapshot())
-            .map_err(SessionStoreError::Io)?;
-
         Ok(())
     }
 
@@ -155,8 +152,6 @@ impl SessionStore {
                 }
             }
         }
-        session_index::remove_snapshot(&self.sessions_dir, session_id)
-            .map_err(SessionStoreError::Io)?;
         Ok(())
     }
 }
