@@ -18,5 +18,10 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["clock"] }
 base64 = "0.22"
 
+# Adapt Tokio pipe halves to the futures-io traits ByteStreams expects.
+# Already in the lockfile at 0.7.18 via other crates; no new version enters.
+[target.'cfg(unix)'.dependencies]
+tokio-util = { version = "0.7", features = ["compat"] }
+
 [dev-dependencies]
 tempfile = "3"

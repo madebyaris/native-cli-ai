@@ -1,13 +1,12 @@
 use std::path::Path;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use futures_util::StreamExt;
 use nca_common::message::{ContentPart, Message, MessageContent, Role};
 use nca_common::tool::{ToolCall, ToolDefinition};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use super::sse::{ChunkSender, LineBuffer, drain};
+use super::sse::{ChunkSender, LineBuffer, PacedRead, ReadPacer};
 use super::{ChatOptions, ProviderError, StreamChunk};
 
 pub fn openai_request_body(
@@ -74,6 +73,99 @@ pub fn openai_request_body_with_options(
         map.insert("reasoning_effort".into(), json!(effort.trim()));
     }
     Ok(Value::Object(map))
+}
+
+/// Borrowed form of the common streaming chunk (P0.3): one choice whose delta
+/// carries plain text and/or reasoning, nothing else. Strings borrow from the
+/// SSE line instead of allocating a `serde_json::Value` tree per chunk.
+///
+/// Anything that does not fit — errors, usage, cost, tool calls, a finish
+/// reason, logprobs, unknown fields, a non-string content — fails this parse
+/// or the eligibility checks in [`parse_fast_openai_chunk`] and falls back to
+/// the full `Value` path, which handles those chunks exactly as before.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // sentinel fields bound the known-field set; unread by design
+struct FastOpenAiChunk<'a> {
+    #[serde(borrow, default)]
+    choices: Option<Vec<FastOpenAiChoice<'a>>>,
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    usage: Option<Value>,
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(borrow, default)]
+    id: Option<&'a str>,
+    #[serde(borrow, default)]
+    object: Option<&'a str>,
+    #[serde(default)]
+    created: Option<i64>,
+    #[serde(borrow, default)]
+    model: Option<&'a str>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // sentinel fields bound the known-field set; unread by design
+struct FastOpenAiChoice<'a> {
+    #[serde(borrow, default)]
+    delta: Option<FastOpenAiDelta<'a>>,
+    #[serde(borrow, default)]
+    finish_reason: Option<&'a str>,
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default)]
+    logprobs: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // sentinel fields bound the known-field set; unread by design
+struct FastOpenAiDelta<'a> {
+    #[serde(borrow, default)]
+    content: Option<&'a str>,
+    #[serde(borrow, default)]
+    reasoning_content: Option<&'a str>,
+    #[serde(borrow, default)]
+    reasoning: Option<&'a str>,
+    #[serde(borrow, default)]
+    role: Option<&'a str>,
+    #[serde(default)]
+    tool_calls: Option<Value>,
+}
+
+/// Parse a chunk on the fast path, returning its reasoning and content deltas.
+/// `None` means "not a plain text/reasoning chunk": the caller re-parses with
+/// `Value` and handles errors, usage, tool calls, and finish reasons there.
+fn parse_fast_openai_chunk(data: &str) -> Option<(Option<&str>, Option<&str>)> {
+    let chunk: FastOpenAiChunk<'_> = serde_json::from_str(data).ok()?;
+    if chunk.error.is_some() || chunk.usage.is_some() || chunk.cost.is_some() {
+        return None;
+    }
+    let mut choices = chunk.choices?;
+    if choices.len() != 1 {
+        return None;
+    }
+    let choice = choices.pop()?;
+    if choice.logprobs.is_some() {
+        return None;
+    }
+    match choice.finish_reason {
+        None | Some("") => {}
+        Some(_) => return None,
+    }
+    let delta = choice.delta?;
+    if delta.tool_calls.is_some() {
+        return None;
+    }
+    // DeepSeek sends the same text in both fields; take the first non-empty
+    // one, as `reasoning_text` does on the `Value` path.
+    let reasoning = delta
+        .reasoning_content
+        .filter(|text| !text.is_empty())
+        .or_else(|| delta.reasoning.filter(|text| !text.is_empty()));
+    Some((reasoning, delta.content))
 }
 
 pub fn spawn_openai_stream(
@@ -203,10 +295,11 @@ pub fn spawn_openai_stream_with_meta(
         return rx;
     }
 
-    let mut byte_stream = response.bytes_stream();
+    let byte_stream = response.bytes_stream();
 
     tokio::spawn(async move {
         let mut tx = ChunkSender::new(tx);
+        let mut pacer = ReadPacer::new(byte_stream);
         let mut buffer = LineBuffer::default();
         let mut tool_calls: BTreeMap<u64, ToolCallAccumulator> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
@@ -214,12 +307,12 @@ pub fn spawn_openai_stream_with_meta(
         let mut api_cost_usd: Option<f64> = None;
 
         loop {
-            let item = tokio::select! {
-                item = byte_stream.next() => item,
-                () = tx.closed() => return,
-            };
-            let Some(item) = item else {
-                break;
+            // One read per 16 ms screen update after quick arrivals (P1.1);
+            // a chunk slower than the cadence is read and flushed at once.
+            let (item, waited) = match pacer.next_paced(&tx).await {
+                PacedRead::Item(item, waited) => (item, waited),
+                PacedRead::End => break,
+                PacedRead::Closed => return,
             };
             let chunk = match item {
                 Ok(chunk) => chunk,
@@ -235,6 +328,7 @@ pub fn spawn_openai_stream_with_meta(
                 }
             };
 
+            let chunk_len = chunk.len();
             buffer.push(&chunk);
 
             while let Some(line) = buffer.next_line() {
@@ -261,8 +355,20 @@ pub fn spawn_openai_stream_with_meta(
                     }
                     finish_openai_stream(&mut tx, &mut tool_calls, finish_reason).await;
                     drop(tx);
-                    drain(byte_stream).await;
+                    pacer.finish().await;
                     return;
+                }
+
+                // Plain text/reasoning chunks borrow their strings (P0.3);
+                // everything else takes the `Value` path below unchanged.
+                if let Some((reasoning, content)) = parse_fast_openai_chunk(data) {
+                    if let Some(text) = reasoning {
+                        tx.reasoning(text).await;
+                    }
+                    if let Some(text) = content.filter(|text| !text.is_empty()) {
+                        tx.text(text).await;
+                    }
+                    continue;
                 }
 
                 let Ok(event) = serde_json::from_str::<Value>(data) else {
@@ -354,6 +460,7 @@ pub fn spawn_openai_stream_with_meta(
                 }
             }
             tx.flush().await;
+            pacer.pace_if_quick(waited, chunk_len);
         }
 
         if reasoning_tokens > 0 || api_cost_usd.is_some() || !dropped_params.is_empty() {
@@ -659,6 +766,86 @@ mod tests {
         let base_url = spawn_sse_server(body, 200, |_| {});
         let response = test_client().get(&base_url).send().await.expect("response");
         collect_chunks(spawn_openai_stream(response, "test")).await
+    }
+
+    #[test]
+    fn fast_path_parses_plain_text_and_reasoning_chunks() {
+        // The shape real OpenAI-style servers send per token.
+        let chunk = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]}"#;
+        let (reasoning, content) = parse_fast_openai_chunk(chunk).expect("fast path");
+        assert_eq!(reasoning, None);
+        assert_eq!(content, Some("hello"));
+
+        // Reasoning precedence mirrors the Value path: reasoning_content wins,
+        // an empty reasoning_content falls back to reasoning.
+        let chunk = r#"{"choices":[{"delta":{"reasoning_content":"think","reasoning":"think","content":"answer"}}]}"#;
+        let (reasoning, content) = parse_fast_openai_chunk(chunk).expect("fast path");
+        assert_eq!(reasoning, Some("think"));
+        assert_eq!(content, Some("answer"));
+
+        let chunk = r#"{"choices":[{"delta":{"reasoning_content":"","reasoning":"fallback"}}]}"#;
+        let (reasoning, _) = parse_fast_openai_chunk(chunk).expect("fast path");
+        assert_eq!(reasoning, Some("fallback"));
+    }
+
+    #[test]
+    fn fast_path_borrows_unescaped_strings_without_copying() {
+        let chunk = r#"{"choices":[{"delta":{"content":"plain"}}]}"#;
+        let (_, content) = parse_fast_openai_chunk(chunk).expect("fast path");
+        let text = content.expect("content");
+        assert_eq!(text, "plain");
+        // A borrowed `&str` field: the slice points into the input chunk.
+        let at = chunk.find("plain").expect("content in chunk");
+        assert!(std::ptr::eq(text, &chunk[at..at + text.len()]));
+    }
+
+    #[test]
+    fn escaped_strings_fall_back_and_still_stream_decoded() {
+        // A borrowed `&str` cannot represent escapes, so such a chunk fails
+        // the fast parse (None) — and the Value fallback must decode it.
+        let chunk = r#"{"choices":[{"delta":{"content":"a\nbé\"q\""}}]}"#;
+        assert_eq!(parse_fast_openai_chunk(chunk), None);
+    }
+
+    #[tokio::test]
+    async fn escaped_content_chunk_streams_decoded_via_the_fallback() {
+        let chunks = stream_chunks(sse(&[
+            r#"{"choices":[{"delta":{"content":"a\nbé\"q\""}}]}"#,
+            "[DONE]",
+        ]))
+        .await;
+        assert_eq!(chunk_kinds(&chunks), ["text", "done"]);
+        assert!(
+            matches!(&chunks[0], StreamChunk::TextDelta(text) if text == "a\nbé\"q\""),
+            "unexpected chunk: {:?}",
+            chunks[0]
+        );
+    }
+
+    #[test]
+    fn fast_path_rejects_chunks_for_the_value_fallback() {
+        // Tool calls, usage, errors, cost, finish reasons, logprobs, unknown
+        // or mistyped fields, multi-choice chunks, and invalid JSON must all
+        // take the Value path, which handles them as before.
+        for chunk in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lookup","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+            r#"{"error":{"message":"boom"},"choices":[{"delta":{"content":"x"}}]}"#,
+            r#"{"cost":0.001,"choices":[{"delta":{"content":"x"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"content":"x"},"logprobs":{"content":[]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"x"}}],"surprise":true}"#,
+            r#"{"choices":[{"delta":{"content":["x"]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"x"}},{"delta":{"content":"y"}}]}"#,
+            r#"{"choices":[{}]}"#,
+            "not json",
+        ] {
+            assert_eq!(
+                parse_fast_openai_chunk(chunk),
+                None,
+                "chunk must fall back: {chunk}"
+            );
+        }
     }
 
     fn finish_reasons(chunks: &[StreamChunk]) -> Vec<&str> {
