@@ -6,13 +6,13 @@
 
 <p align="center">
   <strong>Rust-native coding agent. Single binary. Terminal-first.</strong><br />
-  <sub>v0.71.0 — faster, leaner ACP with zero TUI overhead, lower token usage, and cleaner process cleanup</sub>
+  <sub>v0.72.0 — instant ACP session creation, faster session listing and long replies, and a leaner Linux binary</sub>
 </p>
 
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-0710">What's new</a> ·
+  <a href="#whats-new-in-0720">What's new</a> ·
   <a href="#commands">Commands</a> ·
   <a href="#providers">Providers</a> ·
   <a href="#documentation">Docs</a>
@@ -33,7 +33,29 @@
 - **Desktop clients:** T3 Code, Zed, Termul, and any ACP v1 client — runs on a single-threaded runtime, with the `nca-acp` crate kept free of TUI dependencies
 - **Fast and lean:** `3.5 ms` warm ACP startup on Linux, `11.9 MB` RSS after 20 turns, and compact tool outputs that keep token usage low
 
-## What's new in 0.71.0
+## What's new in 0.72.0
+
+**Faster startup and session listing**
+
+- **No network wait on `session/new`:** ACP session creation and load answer from the disk-cached model catalog and context window at once (or built-in ids where the provider needs no network), instead of fetching the live catalog first. The live lookup runs in the background and is applied when the next turn starts, so clients still converge on the real catalog; providers that report no window are negative-cached so later starts do not repeat a fruitless lookup. A prompt that is large next to the fallback window waits briefly (2s) for the lookup so it is not fitted against a wrong window.
+- **Append-only session index with a recent page:** session saves append one log record plus an O(1) recent-page update instead of rewriting the whole index, and deletes append a tombstone. Short unfiltered listings — CLI sessions within 256 rows, `-r`/`latest`, and ACP `session/list` within its 100-row cap — verify and serve the recent page (newest 256 rows) directly; anything filtered or stale falls back to a full check, and a damaged index is rebuilt from the session files, which remain the sole source of truth.
+- **Faster listing and read-only commands:** inspection commands skip mutating startup work, overlapping session saves are serialized so they cannot finish out of order, and `read_file` bounds long unterminated lines by character count instead of rescanning them.
+
+**Long-reply hot path**
+
+- **Less per-chunk work while streaming:** ACP prompt turns run in their own tokio task, OpenAI- and Anthropic-compatible streaming chunks parse into borrowed `&str` structs on the common text/reasoning path instead of a `serde_json::Value` tree (errors, usage, tool calls, and escaped strings still fall back to the existing path unchanged), ACP event-log appends go through `std::fs::File` instead of a blocking-pool hop per screen update, and ACP stdio uses non-blocking pipes when stdin/stdout are actually FIFOs.
+- **16ms paced reads:** provider streams coalesce a trickle to roughly one read per 16ms screen update, while slow arrivals flush immediately and already-buffered bursts drain at once instead of being stretched by a pace step per socket read.
+
+**Everyday speed and reliability**
+
+- **Cached MCP schemas and a more responsive TUI:** MCP tool schemas are cached with hashed, length-framed fingerprints, and the TUI wakes promptly on state changes (pausing input while an external editor owns the terminal).
+- **ACP sessions finish cleanly on EOF:** when `nca acp` ends on a clean stdin EOF, any turn still running is aborted and every live session is finished through the normal save/index path — `completed` for a successful or never-prompted session, `error` for a failed last turn, and `cancelled` for a cancelled or EOF-aborted turn — instead of staying `running` in the saved JSON. Terminal statuses loaded from disk are preserved.
+- **Leaner Linux release builds:** Linux release binaries are linked with link-time function ordering — a callgrind profile of `initialize`, then `session/new`, then the remaining recorded symbols, behind a ≥75% matched-symbols gate (98.61% measured) — with no Rust or Cargo changes and macOS/Windows builds unchanged. On a Linux VM (medians of 7 alternating runs), fresh ACP session RSS dropped from 10.19 MB to 6.48 MB and PSS from 8.36 MB to 4.65 MB.
+
+<details>
+<summary>Earlier releases</summary>
+
+### 0.71.0
 
 **ACP speed, memory, and architecture**
 
@@ -51,9 +73,6 @@
 - **Connection reuse and bounded catalog cache:** OpenAI-compatible SSE streams drain cleanly after `[DONE]` to keep pooled connections reusable, and `/v1/models` lookups use per-key single-flight locking with expired-entry eviction.
 - **Reasoning output-limit recovery:** when a reasoning model exhausts `max_tokens` before producing visible output or a tool call, `nca` retries up to twice per step (resetting on progress) with progressively firmer guidance, still failing loudly if all retries hit the limit.
 - **Clean process-tree teardown on Windows:** cancelled or timed-out commands use a Windows Job Object (matching Unix process groups) so child processes never leak.
-
-<details>
-<summary>Earlier releases</summary>
 
 ### 0.70.0
 
