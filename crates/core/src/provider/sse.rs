@@ -8,6 +8,99 @@ use super::StreamChunk;
 /// How long to wait for the end of a response after its last event.
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Cadence of one provider read per screen update (P1.1). The ACP event pump
+/// already flushes text to the editor at most once per 16 ms, so reading the
+/// socket more often than that only buys wake-ups: each paced chunk re-polls
+/// the agent loop and the connection for a few bytes.
+pub(super) const READ_PACE: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// One paced read from a provider byte stream.
+pub(super) enum PacedRead<I> {
+    /// A chunk and how long the read waited for it. A wait under
+    /// [`READ_PACE`] is a quick arrival (the caller paces the next read);
+    /// a longer wait means the model is slower than the cadence and the
+    /// chunk was already flushed without extra delay.
+    Item(I, std::time::Duration),
+    /// The stream ended.
+    End,
+    /// The downstream receiver is gone (cancelled).
+    Closed,
+}
+
+/// Paces reads from a provider stream to one per [`READ_PACE`] after quick
+/// arrivals, letting the socket buffer coalesce a burst of small chunks into
+/// fewer, larger reads.
+///
+/// The pacing wait ends at once on downstream close, end of stream, or a
+/// stream error. A data chunk that arrives early inside the window is held
+/// only until the window ends, so no trailing chunk is lost; any further
+/// bytes stay in the socket buffer until the next read.
+pub(super) struct ReadPacer<S> {
+    stream: S,
+    pace_until: Option<tokio::time::Instant>,
+}
+
+impl<S, T, E> ReadPacer<S>
+where
+    S: Stream<Item = Result<T, E>> + Unpin,
+{
+    pub(super) fn new(stream: S) -> Self {
+        Self {
+            stream,
+            pace_until: None,
+        }
+    }
+
+    /// Hold the next read until one pace window after the last flush, when
+    /// the previous chunk arrived quickly. Slow arrivals pace nothing: the
+    /// next read simply waits for the model.
+    pub(super) fn pace_if_quick(&mut self, arrived_quickly: bool) {
+        if arrived_quickly {
+            self.pace_until = Some(tokio::time::Instant::now() + READ_PACE);
+        }
+    }
+
+    pub(super) async fn next_paced(&mut self, tx: &ChunkSender) -> PacedRead<Result<T, E>> {
+        match self.pace_until.take() {
+            None => self.read_now(tx).await,
+            Some(until) => {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(until) => self.read_now(tx).await,
+                    item = self.stream.next() => match item {
+                        None => PacedRead::End,
+                        Some(Err(error)) => PacedRead::Item(Err(error), std::time::Duration::ZERO),
+                        Some(Ok(chunk)) => {
+                            tokio::select! {
+                                _ = tokio::time::sleep_until(until) => {
+                                    PacedRead::Item(Ok(chunk), std::time::Duration::ZERO)
+                                }
+                                () = tx.closed() => PacedRead::Closed,
+                            }
+                        }
+                    },
+                    () = tx.closed() => PacedRead::Closed,
+                }
+            }
+        }
+    }
+
+    async fn read_now(&mut self, tx: &ChunkSender) -> PacedRead<Result<T, E>> {
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            item = self.stream.next() => match item {
+                None => PacedRead::End,
+                Some(item) => PacedRead::Item(item, started.elapsed()),
+            },
+            () = tx.closed() => PacedRead::Closed,
+        }
+    }
+
+    /// Read a finished stream to its end; see [`drain`].
+    pub(super) async fn finish(self) {
+        drain(self.stream).await;
+    }
+}
+
 /// Read a finished response to its end, so its connection can serve the next request. A response
 /// dropped earlier closes the connection, and the next request pays for a new TLS handshake.
 pub(super) async fn drain(mut body: impl Stream + Unpin) {
@@ -115,6 +208,7 @@ impl ChunkSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn line_buffer_joins_lines_and_characters_split_across_reads() {
@@ -168,5 +262,129 @@ mod tests {
             });
         }
         assert_eq!(seen, ["r:think hard", "t:ab", "f:stop", "t:tail"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacer_holds_a_quick_read_until_the_next_pace_step() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let sender = ChunkSender::new(tx);
+        let mut pacer = ReadPacer::new(futures_util::stream::iter([
+            Ok::<u8, String>(1),
+            Ok(2),
+            Ok(3),
+        ]));
+        let start = tokio::time::Instant::now();
+
+        let PacedRead::Item(Ok(first), waited) = pacer.next_paced(&sender).await else {
+            panic!("first read");
+        };
+        assert_eq!(first, 1);
+        pacer.pace_if_quick(waited < READ_PACE);
+
+        // The second chunk is already buffered, but pacing holds it to the
+        // next 16 ms step instead of returning it at once.
+        let PacedRead::Item(Ok(second), _) = pacer.next_paced(&sender).await else {
+            panic!("second read");
+        };
+        assert_eq!(second, 2);
+        assert!(
+            start.elapsed() >= READ_PACE,
+            "quick read was not paced: {:?}",
+            start.elapsed()
+        );
+
+        let PacedRead::Item(Ok(third), _) = pacer.next_paced(&sender).await else {
+            panic!("third read");
+        };
+        assert_eq!(third, 3);
+        assert!(matches!(pacer.next_paced(&sender).await, PacedRead::End));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacer_does_not_delay_a_slow_read() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let sender = ChunkSender::new(tx);
+        let slow = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok::<u8, String>(7)
+        })
+        .chain(futures_util::stream::iter([Ok(8)]));
+        let mut pacer = ReadPacer::new(Box::pin(slow));
+
+        let PacedRead::Item(Ok(first), waited) = pacer.next_paced(&sender).await else {
+            panic!("slow read");
+        };
+        assert_eq!(first, 7);
+        assert!(waited >= READ_PACE, "waited {waited:?}");
+        // A chunk slower than the cadence needs no pacing: it is delivered at
+        // once and the next read is not held back either.
+        pacer.pace_if_quick(waited < READ_PACE);
+        let before = tokio::time::Instant::now();
+        let PacedRead::Item(Ok(second), _) = pacer.next_paced(&sender).await else {
+            panic!("follow-up read");
+        };
+        assert_eq!(second, 8);
+        assert!(
+            before.elapsed() < READ_PACE,
+            "slow stream gained a pacing delay: {:?}",
+            before.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacer_ends_the_wait_at_once_on_end_error_and_close() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let sender = ChunkSender::new(tx);
+
+        // End of stream inside the pacing window.
+        let mut pacer = ReadPacer::new(futures_util::stream::iter([Ok::<u8, String>(1)]));
+        let PacedRead::Item(Ok(_), waited) = pacer.next_paced(&sender).await else {
+            panic!("first read");
+        };
+        pacer.pace_if_quick(waited < READ_PACE);
+        let before = tokio::time::Instant::now();
+        assert!(matches!(pacer.next_paced(&sender).await, PacedRead::End));
+        assert!(
+            before.elapsed() < READ_PACE,
+            "end of stream waited out the pace window: {:?}",
+            before.elapsed()
+        );
+
+        // A stream error inside the window is returned at once, not held.
+        let mut pacer = ReadPacer::new(futures_util::stream::iter([
+            Ok::<u8, String>(1),
+            Err("boom".to_string()),
+        ]));
+        let PacedRead::Item(Ok(_), waited) = pacer.next_paced(&sender).await else {
+            panic!("first read");
+        };
+        pacer.pace_if_quick(waited < READ_PACE);
+        let before = tokio::time::Instant::now();
+        let PacedRead::Item(Err(error), _) = pacer.next_paced(&sender).await else {
+            panic!("error read");
+        };
+        assert_eq!(error, "boom");
+        assert!(
+            before.elapsed() < READ_PACE,
+            "stream error waited out the pace window: {:?}",
+            before.elapsed()
+        );
+
+        // Downstream close (cancel) inside the window.
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let sender = ChunkSender::new(tx);
+        let mut pacer = ReadPacer::new(futures_util::stream::iter([Ok::<u8, String>(1), Ok(2)]));
+        let PacedRead::Item(Ok(_), waited) = pacer.next_paced(&sender).await else {
+            panic!("first read");
+        };
+        pacer.pace_if_quick(waited < READ_PACE);
+        drop(rx);
+        let before = tokio::time::Instant::now();
+        assert!(matches!(pacer.next_paced(&sender).await, PacedRead::Closed));
+        assert!(
+            before.elapsed() < READ_PACE,
+            "close waited out the pace window: {:?}",
+            before.elapsed()
+        );
     }
 }

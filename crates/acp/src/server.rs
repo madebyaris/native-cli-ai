@@ -2,7 +2,7 @@
 
 use crate::history;
 use crate::options;
-use crate::session::{SessionSlot, TurnError};
+use crate::session::{SessionSlot, TurnError, TurnTask};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AvailableCommandsUpdate, CancelNotification, CurrentModeUpdate,
@@ -12,7 +12,7 @@ use agent_client_protocol::schema::v1::{
     PromptRequest, PromptResponse, SessionCapabilities, SessionConfigOption,
     SessionDeleteCapabilities, SessionId, SessionInfo, SessionListCapabilities,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
 };
 use agent_client_protocol::{Client, ConnectionTo, Error, Responder};
 use nca_common::config::{NcaConfig, PermissionMode};
@@ -214,9 +214,31 @@ impl AcpServer {
         slot.touch();
 
         let prompt = request.prompt;
-        cx.spawn(async move {
-            let result = slot.run_prompt(prompt).await;
-            slot.busy.store(false, Ordering::SeqCst);
+        // Run the turn in its own Tokio task instead of `cx.spawn` (P0.3):
+        // nested inside the connection future, every streamed chunk
+        // re-polled the whole connection to deliver a few bytes. The handle
+        // is kept on the slot so a closing connection can abort the turn
+        // (see `abort_all_turn_tasks`); a normal `session/cancel` still
+        // goes through the slot's flags so this task can answer the prompt
+        // with `Cancelled` instead of vanishing with the responder.
+        let task_slot = slot.clone();
+        let task = TurnTask::spawn(async move {
+            let _busy = BusyGuard(task_slot.clone());
+            let result = tokio::select! {
+                biased;
+                result = task_slot.run_prompt(prompt) => result,
+                _ = cx.incoming_closed() => {
+                    // The client went away mid-turn. Dropping the turn
+                    // future aborts it; the flags stop its provider stream
+                    // and any tool the agent loop is waiting on.
+                    task_slot.cancel().await;
+                    Err(TurnError {
+                        message: "connection closed".to_string(),
+                        stop_reason: Some(StopReason::Cancelled),
+                    })
+                }
+            };
+            task_slot.busy.store(false, Ordering::SeqCst);
             match result {
                 Ok(stop_reason) => {
                     let _ = responder.respond(PromptResponse::new(stop_reason));
@@ -232,8 +254,8 @@ impl AcpServer {
                     let _ = responder.respond_with_internal_error(message);
                 }
             }
-            Ok(())
-        })?;
+        });
+        slot.set_turn_task(task).await;
         Ok(())
     }
 
@@ -516,6 +538,19 @@ impl AcpServer {
         }
     }
 
+    /// Abort every running prompt turn and wait for them to stop. Called
+    /// when the connection ends so a dropped client cannot leave turns
+    /// streaming (and holding providers) to nobody.
+    pub async fn abort_all_turn_tasks(&self) {
+        let slots: Vec<Arc<SessionSlot>> = {
+            let sessions = self.sessions.lock().await;
+            sessions.values().cloned().collect()
+        };
+        for slot in slots {
+            slot.abort_turn_task().await;
+        }
+    }
+
     /// Keep the number of live supervisors bounded. Evicted sessions keep their
     /// slot and resume from disk on the next prompt.
     async fn enforce_capacity(&self, keep: &str) {
@@ -582,6 +617,16 @@ impl AcpServer {
                 tracing::warn!(error = %error, workspace = %cwd.display(), "workspace migration task failed");
             }
         }
+    }
+}
+
+/// Clears a session's busy flag when its turn task ends for any reason,
+/// including being aborted when the connection closes mid-turn.
+struct BusyGuard(Arc<SessionSlot>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::SeqCst);
     }
 }
 

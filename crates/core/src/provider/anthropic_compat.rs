@@ -1,13 +1,12 @@
 use std::path::Path;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use futures_util::StreamExt;
 use nca_common::message::{ContentPart, Message, MessageContent, Role};
 use nca_common::tool::ToolDefinition;
 use serde_json::{Value, json};
 
 use super::openai_compat::{error_chain, tool_call_chunk};
-use super::sse::{ChunkSender, LineBuffer};
+use super::sse::{ChunkSender, LineBuffer, PacedRead, READ_PACE, ReadPacer};
 use super::{ChatOptions, ProviderError, StreamChunk};
 
 pub fn anthropic_request_body(
@@ -73,6 +72,62 @@ pub fn anthropic_request_body_with_options(
         map.insert("top_p".into(), json!(top_p));
     }
     Ok(Value::Object(map))
+}
+
+/// Borrowed form of a `content_block_delta` carrying plain text or thinking
+/// (P0.3). Strings borrow from the SSE line instead of allocating a
+/// `serde_json::Value` tree per chunk.
+///
+/// Tool-input deltas, signature deltas, usage, stop reasons, errors, and any
+/// unknown field fail this parse or the eligibility checks and fall back to
+/// the full `Value` path, which handles them exactly as before.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // `index` bounds the known-field set; unread by design
+struct FastAnthropicEvent<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: Option<&'a str>,
+    #[serde(borrow, default)]
+    delta: Option<FastAnthropicDelta<'a>>,
+    #[serde(default)]
+    index: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FastAnthropicDelta<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: Option<&'a str>,
+    #[serde(borrow, default)]
+    text: Option<&'a str>,
+    #[serde(borrow, default)]
+    thinking: Option<&'a str>,
+}
+
+enum FastAnthropicDeltaText<'a> {
+    Text(&'a str),
+    Reasoning(&'a str),
+}
+
+/// Parse a delta on the fast path. `None` means the caller re-parses with
+/// `Value` (tool input, signatures, errors, usage) as before.
+fn parse_fast_anthropic_delta<'a>(
+    event_type: &str,
+    data: &'a str,
+) -> Option<FastAnthropicDeltaText<'a>> {
+    if event_type != "content_block_delta" {
+        return None;
+    }
+    let event: FastAnthropicEvent<'_> = serde_json::from_str(data).ok()?;
+    if event.kind != Some("content_block_delta") {
+        return None;
+    }
+    let delta = event.delta?;
+    match delta.kind {
+        Some("text_delta") => delta.text.map(FastAnthropicDeltaText::Text),
+        Some("thinking_delta") => delta.thinking.map(FastAnthropicDeltaText::Reasoning),
+        _ => None,
+    }
 }
 
 pub fn spawn_anthropic_stream(
@@ -201,10 +256,11 @@ pub fn spawn_anthropic_stream_with_meta(
         return rx;
     }
 
-    let mut byte_stream = response.bytes_stream();
+    let byte_stream = response.bytes_stream();
 
     tokio::spawn(async move {
         let mut tx = ChunkSender::new(tx);
+        let mut pacer = ReadPacer::new(byte_stream);
         let mut buffer = LineBuffer::default();
         let mut event_type = String::new();
         let mut tool_id = String::new();
@@ -216,12 +272,12 @@ pub fn spawn_anthropic_stream_with_meta(
         let mut finish_reason: Option<String> = None;
 
         loop {
-            let item = tokio::select! {
-                item = byte_stream.next() => item,
-                () = tx.closed() => return,
-            };
-            let Some(item) = item else {
-                break;
+            // One read per 16 ms screen update after quick arrivals (P1.1);
+            // a chunk slower than the cadence is read and flushed at once.
+            let (item, waited) = match pacer.next_paced(&tx).await {
+                PacedRead::Item(item, waited) => (item, waited),
+                PacedRead::End => break,
+                PacedRead::Closed => return,
             };
             let chunk = match item {
                 Ok(chunk) => chunk,
@@ -259,6 +315,21 @@ pub fn spawn_anthropic_stream_with_meta(
                 let data = line["data:".len()..].trim();
                 if data == "[DONE]" {
                     break;
+                }
+
+                // Plain text/thinking deltas borrow their strings (P0.3);
+                // everything else takes the `Value` path below unchanged.
+                if let Some(fast) = parse_fast_anthropic_delta(&event_type, data) {
+                    match fast {
+                        FastAnthropicDeltaText::Text(text) if !text.is_empty() => {
+                            tx.text(text).await;
+                        }
+                        FastAnthropicDeltaText::Reasoning(text) if !text.is_empty() => {
+                            tx.reasoning(text).await;
+                        }
+                        _ => {}
+                    }
+                    continue;
                 }
 
                 let Ok(event) = serde_json::from_str::<Value>(data) else {
@@ -368,6 +439,7 @@ pub fn spawn_anthropic_stream_with_meta(
                 }
             }
             tx.flush().await;
+            pacer.pace_if_quick(waited < READ_PACE);
         }
 
         flush_anthropic_tool_call(&mut tx, &mut tool_id, &mut tool_name, &mut tool_input).await;
@@ -633,6 +705,97 @@ mod tests {
         let base_url = spawn_sse_server(body, 200, |_| {});
         let response = test_client().get(&base_url).send().await.expect("response");
         collect_chunks(spawn_anthropic_stream(response, "test")).await
+    }
+
+    #[test]
+    fn fast_path_parses_text_and_thinking_deltas() {
+        let text = parse_fast_anthropic_delta(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hello"}}"#,
+        )
+        .expect("fast path");
+        assert!(matches!(text, FastAnthropicDeltaText::Text(t) if t == "hello"));
+
+        let thinking = parse_fast_anthropic_delta(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me "}}"#,
+        )
+        .expect("fast path");
+        assert!(matches!(thinking, FastAnthropicDeltaText::Reasoning(t) if t == "Let me "));
+
+        // Unescaped strings borrow the input slice.
+        let chunk =
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"plain"}}"#;
+        let plain = parse_fast_anthropic_delta("content_block_delta", chunk).expect("fast path");
+        let FastAnthropicDeltaText::Text(text) = plain else {
+            panic!("text delta");
+        };
+        assert_eq!(text, "plain");
+        let at = chunk.find("plain").expect("text in chunk");
+        assert!(std::ptr::eq(text, &chunk[at..at + text.len()]));
+
+        // A borrowed `&str` cannot represent escapes: the fast parse fails
+        // (None) and the Value fallback decodes the string instead.
+        assert!(
+            parse_fast_anthropic_delta(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"a\nbé\"q\""}}"#,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn escaped_text_delta_streams_decoded_via_the_fallback() {
+        let chunks = stream_chunks(sse(&[(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"a\nbé\"q\""}}"#,
+        )]))
+        .await;
+        assert_eq!(chunk_kinds(&chunks), ["text", "done"]);
+        assert!(
+            matches!(&chunks[0], StreamChunk::TextDelta(text) if text == "a\nbé\"q\""),
+            "unexpected chunk: {:?}",
+            chunks[0]
+        );
+    }
+
+    #[test]
+    fn fast_path_rejects_non_text_deltas_for_the_value_fallback() {
+        // Tool input, signature deltas, a mismatched event or payload type,
+        // unknown fields, and invalid JSON take the Value path unchanged.
+        for (event_type, payload) in [
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","delta":{"type":"signature_delta","signature":"EqQBCgIY"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"message_delta","delta":{"type":"text_delta","text":"x"}}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"x","extra":1}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":42}}"#,
+            ),
+            ("content_block_delta", "not json"),
+        ] {
+            assert!(
+                parse_fast_anthropic_delta(event_type, payload).is_none(),
+                "{event_type} {payload} must fall back"
+            );
+        }
     }
 
     fn finish_reasons(chunks: &[StreamChunk]) -> Vec<&str> {

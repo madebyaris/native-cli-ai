@@ -18,11 +18,11 @@ use nca_common::message::ImageAttachment;
 use nca_runtime::supervisor::{
     QuestionPendingMap, Supervisor, SupervisorConfig, spawn_subagent_consumer,
 };
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
@@ -46,6 +46,32 @@ impl TurnError {
     }
 }
 
+/// Handle to a prompt turn running in its own Tokio task (P0.3).
+///
+/// The turn used to run inside the ACP connection future (`cx.spawn`), so
+/// every streamed chunk re-polled the whole connection. A plain
+/// `tokio::spawn` decouples them; this handle is what lets a closing
+/// connection abort the turn instead of abandoning it.
+pub(crate) struct TurnTask {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl TurnTask {
+    pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
+        Self {
+            handle: tokio::spawn(future),
+        }
+    }
+
+    /// Abort the turn and wait until it has actually stopped, so its drop
+    /// guards (clearing `busy`, dropping the provider stream) have run
+    /// before the caller moves on.
+    pub(crate) async fn abort(mut self) {
+        self.handle.abort();
+        let _ = (&mut self.handle).await;
+    }
+}
+
 pub struct SessionSlot {
     pub id: String,
     pub cwd: PathBuf,
@@ -65,6 +91,9 @@ pub struct SessionSlot {
     model_catalog: Mutex<Vec<String>>,
     question_pending: Mutex<Option<QuestionPendingMap>>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Running prompt turn, kept so the connection ending can abort it
+    /// instead of leaving it writing to a dead client.
+    turn_task: Mutex<Option<TurnTask>>,
     pub(crate) cx: ConnectionTo<Client>,
     elicitation: Arc<AtomicBool>,
     supports_compaction: bool,
@@ -96,6 +125,7 @@ impl SessionSlot {
             model_catalog: Mutex::new(Vec::new()),
             question_pending: Mutex::new(None),
             pump: Mutex::new(None),
+            turn_task: Mutex::new(None),
             cx,
             elicitation,
             supports_compaction,
@@ -119,6 +149,22 @@ impl SessionSlot {
         // streaming response; the approval flag alone only stops new tools.
         if let Some(flag) = self.turn_cancel.lock().await.as_ref() {
             flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Remember the Tokio task running this session's prompt turn.
+    pub async fn set_turn_task(&self, task: TurnTask) {
+        *self.turn_task.lock().await = Some(task);
+    }
+
+    /// Abort the running turn task, if any, and wait for it to stop. Used
+    /// when the connection ends or the session is discarded; a normal
+    /// `session/cancel` goes through [`Self::cancel`] instead, so the turn
+    /// unwinds cooperatively and still answers the prompt with `Cancelled`.
+    pub async fn abort_turn_task(&self) {
+        let task = self.turn_task.lock().await.take();
+        if let Some(task) = task {
+            task.abort().await;
         }
     }
 
@@ -365,6 +411,7 @@ impl SessionSlot {
     /// Drop the supervisor without saving. Used by `session/delete`, where the
     /// state and event log are about to be removed from disk.
     pub async fn discard(&self) {
+        self.abort_turn_task().await;
         *self.supervisor.lock().await = None;
         *self.cancel.lock().await = None;
         *self.turn_cancel.lock().await = None;
@@ -716,8 +763,14 @@ async fn last_event_id(path: &Path) -> u64 {
 ///
 /// Streamed text is held back until it is flushed to the client or another event follows, so a
 /// long answer costs one file write per screen update instead of one per token.
+///
+/// Writes go through a plain `std::fs::File` (P0.3): `tokio::fs` hands every
+/// write to a blocking-pool thread, which dominates the cost of these few
+/// hundred bytes per screen update. A very slow disk could stall the worker
+/// for the duration of one small append into the page cache; that is the
+/// accepted trade for the long-reply hot path.
 struct EventLog {
-    file: Option<tokio::fs::File>,
+    file: Option<std::fs::File>,
     event_id: u64,
     text: String,
     lines: String,
@@ -748,21 +801,21 @@ impl EventLog {
         }
     }
 
-    async fn write(&mut self) {
+    fn write(&mut self) {
         self.end_text();
         let lines = std::mem::take(&mut self.lines);
         if let Some(file) = self.file.as_mut()
             && !lines.is_empty()
         {
-            let _ = file.write_all(lines.as_bytes()).await;
+            let _ = file.write_all(lines.as_bytes());
         }
     }
 
     /// Write everything and wait until the file has it.
-    async fn sync(&mut self) {
-        self.write().await;
+    fn sync(&mut self) {
+        self.write();
         if let Some(file) = self.file.as_mut() {
-            let _ = file.flush().await;
+            let _ = file.flush();
         }
     }
 }
@@ -773,6 +826,10 @@ struct PumpState {
     thought: String,
     saw_token: bool,
     deadline: Option<tokio::time::Instant>,
+    /// When buffered text last went to the client. A streamed chunk arriving
+    /// at least one flush interval after this is a slow model and goes out
+    /// at once instead of waiting for a fresh deadline (P1.1).
+    last_flush: Option<tokio::time::Instant>,
     compaction_id: u64,
     active_compaction: Option<String>,
     session_id: SessionId,
@@ -794,32 +851,34 @@ impl PumpState {
             &mut self.text,
             &mut self.thought,
         );
+        self.last_flush = Some(tokio::time::Instant::now());
     }
 
     async fn handle(&mut self, event: AgentEvent) {
         self.log.push(&event);
         if !matches!(event, AgentEvent::TokensStreamed { .. }) {
-            self.log.write().await;
+            self.log.write();
         }
         match event {
             AgentEvent::TokensStreamed { delta } => {
                 let first = !self.saw_token;
                 self.text.push_str(&delta);
                 self.saw_token = true;
-                if first || self.text.len() >= FLUSH_BYTES {
+                let now = tokio::time::Instant::now();
+                if should_flush_streamed(now, self.last_flush, first, self.text.len()) {
+                    let buffered = self.text.len();
                     self.flush();
                     // Persist the first token immediately so a crash or stall
-                    // cannot lose it, and keep the 16 ms deadline for later chunks.
-                    if should_persist_streamed_text(first, self.text.len()) {
-                        self.log.write().await;
+                    // cannot lose it.
+                    if should_persist_streamed_text(first, buffered) {
+                        self.log.write();
                     }
-                    if first {
-                        self.deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
-                    } else {
-                        self.deadline = None;
-                    }
+                    self.deadline = None;
                 } else if self.deadline.is_none() {
-                    self.deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
+                    // Quick chunk: hold it until one screen-update step
+                    // after the last flush so bursts coalesce into one
+                    // client update (P1.1).
+                    self.deadline = Some(self.last_flush.unwrap_or(now) + FLUSH_INTERVAL);
                 }
             }
             AgentEvent::MessageReceived { role, content } if role == "assistant" => {
@@ -951,15 +1010,16 @@ fn spawn_event_pump(
     config: PumpConfig,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Direct std file (P0.3): opened once here, then written synchronously
+        // by the pump without a blocking-pool hop per screen update.
         let log_file = {
             if let Some(parent) = config.log_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
+                let _ = std::fs::create_dir_all(parent);
             }
-            tokio::fs::OpenOptions::new()
+            std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&config.log_path)
-                .await
                 .ok()
         };
 
@@ -974,6 +1034,7 @@ fn spawn_event_pump(
             thought: String::new(),
             saw_token: false,
             deadline: None,
+            last_flush: None,
             compaction_id: 0,
             active_compaction: None,
             session_id: config.session_id,
@@ -993,14 +1054,14 @@ fn spawn_event_pump(
                         _ = tokio::time::sleep_until(at) => {
                             state.flush();
                             state.deadline = None;
-                            state.log.write().await;
+                            state.log.write();
                             continue;
                         }
                         request = flush_rx.recv() => {
                             state.drain(&mut event_rx).await;
                             state.flush();
                             state.deadline = None;
-                            state.log.sync().await;
+                            state.log.sync();
                             if let Some(done) = request {
                                 let _ = done.send(());
                             }
@@ -1014,7 +1075,7 @@ fn spawn_event_pump(
                         request = flush_rx.recv() => {
                             state.drain(&mut event_rx).await;
                             state.flush();
-                            state.log.sync().await;
+                            state.log.sync();
                             if let Some(done) = request {
                                 let _ = done.send(());
                             }
@@ -1026,7 +1087,7 @@ fn spawn_event_pump(
 
             let Some(event) = event else {
                 state.flush();
-                state.log.sync().await;
+                state.log.sync();
                 break;
             };
             state.handle(event).await;
@@ -1036,6 +1097,24 @@ fn spawn_event_pump(
 
 fn should_persist_streamed_text(first: bool, buffered: usize) -> bool {
     first || buffered >= FLUSH_BYTES
+}
+
+/// Whether buffered streamed text should go to the client now (P1.1).
+///
+/// The first chunk of a reply and a full buffer always flush. A chunk that
+/// arrives at least one flush interval after the previous flush came from a
+/// slower-than-screen model, so it also flushes at once — holding it for a
+/// fresh 16 ms deadline was the delay slow models saw on every token.
+/// Quicker chunks wait for that deadline and coalesce into one update.
+fn should_flush_streamed(
+    now: tokio::time::Instant,
+    last_flush: Option<tokio::time::Instant>,
+    first: bool,
+    buffered: usize,
+) -> bool {
+    first
+        || buffered >= FLUSH_BYTES
+        || last_flush.is_none_or(|last| now.saturating_duration_since(last) >= FLUSH_INTERVAL)
 }
 
 fn flush(
@@ -1219,7 +1298,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("log.jsonl");
         let mut log = EventLog {
-            file: Some(tokio::fs::File::create(&path).await.expect("create")),
+            file: Some(std::fs::File::create(&path).expect("create")),
             event_id: 0,
             text: String::new(),
             lines: String::new(),
@@ -1233,7 +1312,7 @@ mod tests {
             message: "stop".into(),
         });
         log.push(&token("again"));
-        log.sync().await;
+        log.sync();
 
         let text = std::fs::read_to_string(&path).expect("read");
         let events: Vec<EventEnvelope> = text
@@ -1255,6 +1334,70 @@ mod tests {
         assert!(should_persist_streamed_text(true, 1));
         assert!(!should_persist_streamed_text(false, 8));
         assert!(should_persist_streamed_text(false, FLUSH_BYTES));
+    }
+
+    #[test]
+    fn slow_streamed_chunks_flush_at_once_and_quick_ones_coalesce() {
+        let now = tokio::time::Instant::now();
+        let slow_last = now - Duration::from_millis(20);
+        let quick_last = now - Duration::from_millis(1);
+
+        // First chunk of a reply always goes out.
+        assert!(should_flush_streamed(now, None, true, 1));
+        // No previous flush: nothing to coalesce with.
+        assert!(should_flush_streamed(now, None, false, 1));
+        // 20 ms after the last flush (slower than a screen update): send now,
+        // never add another 16 ms deadline on top of the model's own pace.
+        assert!(should_flush_streamed(now, Some(slow_last), false, 1));
+        // Exactly one interval after: also immediate.
+        assert!(should_flush_streamed(
+            now,
+            Some(now - FLUSH_INTERVAL),
+            false,
+            1
+        ));
+        // 1 ms after, small buffer: hold for the deadline so bursts join up.
+        assert!(!should_flush_streamed(now, Some(quick_last), false, 8));
+        // A full buffer flushes even inside the interval.
+        assert!(should_flush_streamed(
+            now,
+            Some(quick_last),
+            false,
+            FLUSH_BYTES
+        ));
+    }
+
+    #[tokio::test]
+    async fn aborting_a_turn_task_stops_it_and_runs_its_drop_guards() {
+        use std::sync::atomic::AtomicBool;
+
+        struct BusyGuard(Arc<AtomicBool>);
+        impl Drop for BusyGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let busy = Arc::new(AtomicBool::new(true));
+        let guard = BusyGuard(busy.clone());
+        let task = TurnTask::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+
+        // Abort must end the task promptly (not hang) and drop the future,
+        // which clears the busy flag via the guard — the same cleanup the
+        // prompt wrapper relies on when a connection drops mid-turn.
+        tokio::time::timeout(Duration::from_secs(2), task.abort())
+            .await
+            .expect("abort completes promptly");
+        assert!(!busy.load(Ordering::SeqCst), "drop guard did not run");
+
+        // Aborting is also clean when the task already finished on its own.
+        let finished = TurnTask::spawn(async {});
+        tokio::time::timeout(Duration::from_secs(2), finished.abort())
+            .await
+            .expect("aborting a finished task completes");
     }
 
     fn sample_question(allow_custom: bool) -> InteractiveQuestionPayload {
