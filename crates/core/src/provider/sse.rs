@@ -72,13 +72,20 @@ where
             None => self.read_now(tx).await,
             Some(until) => {
                 // Bulk already buffered (burst): drain it now instead of
-                // holding each socket read for a full pace step.
-                match self.poll_stream_now() {
-                    std::task::Poll::Ready(Some(item)) => {
-                        return PacedRead::Item(item, std::time::Duration::ZERO);
+                // holding each socket read for a full pace step. The yields
+                // let the connection driver task run first — on a
+                // current-thread runtime it may not have read the socket
+                // into the body buffer yet when this poll happens. A drain
+                // hit reports a full pace step waited, so the caller does
+                // not pace the next read either: bulk keeps draining.
+                for _ in 0..16 {
+                    match self.poll_stream_now() {
+                        std::task::Poll::Ready(Some(item)) => {
+                            return PacedRead::Item(item, READ_PACE);
+                        }
+                        std::task::Poll::Ready(None) => return PacedRead::End,
+                        std::task::Poll::Pending => tokio::task::yield_now().await,
                     }
-                    std::task::Poll::Ready(None) => return PacedRead::End,
-                    std::task::Poll::Pending => {}
                 }
                 tokio::select! {
                     _ = tokio::time::sleep_until(until) => self.read_now(tx).await,
@@ -357,6 +364,12 @@ mod tests {
             before.elapsed() < READ_PACE,
             "buffered burst was held by pacing: {:?}",
             before.elapsed()
+        );
+        // A drain hit reports a full pace step waited, so the caller does
+        // not pace the next read either.
+        assert!(
+            waited >= READ_PACE,
+            "drain hit must not re-pace: {waited:?}"
         );
         pacer.pace_if_quick(waited < READ_PACE);
         let PacedRead::Item(Ok(third), _) = pacer.next_paced(&sender).await else {
