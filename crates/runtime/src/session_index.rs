@@ -24,7 +24,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const INDEX_VERSION: u32 = 5;
+const INDEX_VERSION: u32 = 6;
 const LOG_FILE: &str = "log";
 const RECENT_FILE: &str = "recent";
 const LOCK_FILE: &str = "lock";
@@ -101,6 +101,12 @@ struct RecentFile {
     log_inode: u64,
     log_len: u64,
     dir_stamp: FileStamp,
+    /// Precise-clock time this provenance snapshot was taken. The racy
+    /// window is also measured from here: filesystem stamps come from a
+    /// coarse clock (Linux inode timestamps lag realtime by up to a tick,
+    /// worse on some filesystems), so stamp age alone can leave the window
+    /// before the directory has actually settled.
+    written_ns: u64,
     /// Commutative digest of (filename, inode) over all session files:
     /// xor of per-entry hashes plus the entry count. Commutative so a save
     /// renaming one file can adjust it without rescanning the directory.
@@ -282,6 +288,10 @@ pub fn load_snapshots(sessions_dir: &Path) -> Result<(Vec<SessionSnapshot>, Vec<
 /// directory stamp moved, the names digest differs inside the racy window,
 /// or any page row's file stamp changed.
 pub fn load_recent_page(sessions_dir: &Path, max_rows: usize) -> Option<RecentPage> {
+    load_recent_page_at(sessions_dir, max_rows, now_ns())
+}
+
+fn load_recent_page_at(sessions_dir: &Path, max_rows: usize, now: u64) -> Option<RecentPage> {
     if !sessions_dir.exists() {
         return None;
     }
@@ -296,7 +306,12 @@ pub fn load_recent_page(sessions_dir: &Path, max_rows: usize) -> Option<RecentPa
     }
     // Inside the settle window the directory stamp may not have ticked yet
     // for a just-added/removed/renamed file, so compare the full digest.
-    if now_ns().saturating_sub(dir_stamp.newest_ns()) < SETTLE_NS {
+    // Measure the window from the provenance write time as well as the
+    // stamp: both are precise-clock deltas here, whereas stamp age mixes
+    // the precise clock with the filesystem's coarse timestamp clock.
+    let recently_written = now.saturating_sub(recent.written_ns) < SETTLE_NS;
+    let stamp_young = now.saturating_sub(dir_stamp.newest_ns()) < SETTLE_NS;
+    if recently_written || stamp_young {
         let (names_xor, names_count) = scan_names_digest(sessions_dir)?;
         if names_xor != recent.names_xor || names_count != recent.names_count {
             return None;
@@ -570,7 +585,15 @@ fn persist_after_full_check(
         return;
     };
     let dir_stamp = stamp_of_path(sessions_dir).unwrap_or(ZERO_STAMP);
-    let recent = build_recent(rows, log_stamp, dir_stamp, names_xor, names_count);
+    let written_ns = now_ns();
+    let recent = build_recent(
+        rows,
+        log_stamp,
+        dir_stamp,
+        written_ns,
+        names_xor,
+        names_count,
+    );
     let _ = write_recent(idx_dir, &recent);
 }
 
@@ -578,6 +601,7 @@ fn build_recent(
     rows: &[IndexRow],
     log_stamp: FileStamp,
     dir_stamp: FileStamp,
+    written_ns: u64,
     names_xor: u64,
     names_count: u64,
 ) -> RecentFile {
@@ -600,6 +624,7 @@ fn build_recent(
         log_inode: log_stamp.inode,
         log_len: log_stamp.len,
         dir_stamp,
+        written_ns,
         names_xor,
         names_count,
         snapshot_count,
@@ -941,6 +966,7 @@ fn refresh_recent_provenance(sessions_dir: &Path, recent: &mut RecentFile) {
     if let Some(dir_stamp) = stamp_of_path(sessions_dir) {
         recent.dir_stamp = dir_stamp;
     }
+    recent.written_ns = now_ns();
 }
 
 fn remove_id(ids: &mut Vec<String>, id: &str) -> bool {
@@ -1606,7 +1632,12 @@ mod tests {
         recent.dir_stamp = stamp_of_path(dir.path()).unwrap();
         recent.names_count += 1;
         write_recent(&index_dir(dir.path()), &recent).unwrap();
-        assert!(load_recent_page(dir.path(), RECENT_PAGE_CAP).is_none());
+        // Evaluate at the provenance write time, deterministically inside
+        // the racy window. The wall clock here is not usable: filesystem
+        // stamps come from a coarse clock that can lag realtime, and a
+        // busy runner can pause this test for longer than the settle
+        // window between the operations above and the assertion.
+        assert!(load_recent_page_at(dir.path(), RECENT_PAGE_CAP, recent.written_ns).is_none());
         assert_matches_ground_truth(dir.path());
     }
 

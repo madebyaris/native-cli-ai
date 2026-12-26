@@ -35,7 +35,10 @@ via temp file + rename.
 
 `recent` holds the newest 256 snapshot rows, the unreadable id list, the
 snapshot count, and provenance: log inode/length, sessions-directory stamp,
-and a commutative digest (xor + count) of all session filenames and inodes.
+the precise-clock write time (the racy window is measured from it as well as
+from the stamp, since filesystem stamps use a coarse clock that can lag
+realtime), and a commutative digest (xor + count) of all session filenames
+and inodes.
 The commutative form lets a save adjust the digest for the one file it
 renamed in O(1).
 
