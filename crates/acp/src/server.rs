@@ -364,24 +364,29 @@ impl AcpServer {
             .map_err(|e| e.to_string())?;
         // Newest first already. Resolving a path costs several system calls, so only do it for
         // sessions saved under another spelling of this workspace.
-        let sessions: Vec<_> = snapshots
+        let matching: Vec<_> = snapshots
             .into_iter()
             .filter(|snapshot| {
                 snapshot.workspace == cwd
                     || canonicalize(&snapshot.workspace).is_ok_and(|path| path == cwd)
             })
+            .collect();
+        // Remember every matching id. The response is capped, but delete has no cwd
+        // and a custom history directory cannot be recovered by the product-home scan.
+        let mut known = self.known_sessions.lock().await;
+        for snapshot in &matching {
+            known.insert(snapshot.id.clone(), cwd.clone());
+        }
+        drop(known);
+        Ok(matching
+            .into_iter()
             .take(100)
             .map(|snapshot| {
                 SessionInfo::new(snapshot.id, cwd.clone())
                     .title(snapshot.title)
                     .updated_at(Some(snapshot.updated_at.to_rfc3339()))
             })
-            .collect();
-        let mut known = self.known_sessions.lock().await;
-        for info in &sessions {
-            known.insert(info.session_id.0.to_string(), cwd.clone());
-        }
-        Ok(sessions)
+            .collect())
     }
 
     pub async fn set_mode(

@@ -153,6 +153,20 @@ fn current_rows(sessions_dir: &Path) -> Result<Vec<IndexRow>, String> {
         // The stamp is taken before the file is read, so a write in between shows up next time.
         let now = nanos(SystemTime::now());
         let Some(stamp) = file_stamp(&entry) else {
+            // A dangling symlink or a file whose metadata cannot be read is still a
+            // session entry. Report it as unreadable instead of dropping the id.
+            changed = true;
+            rows.push(IndexRow {
+                snapshot: None,
+                settled: true,
+                id,
+                stamp: FileStamp {
+                    inode: 0,
+                    len: 0,
+                    modified_ns: 0,
+                    changed_ns: 0,
+                },
+            });
             continue;
         };
         match known.remove(&id) {
@@ -527,6 +541,23 @@ mod tests {
         assert!(unreadable.is_empty());
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].id, "chat");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_session_symlink_is_reported_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path(), "good", 10);
+        std::os::unix::fs::symlink(
+            dir.path().join("missing.json"),
+            dir.path().join("gone.json"),
+        )
+        .unwrap();
+        let (snapshots, unreadable) = load_snapshots(dir.path()).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(unreadable, vec!["gone".to_string()]);
+        let (_, again) = load_snapshots(dir.path()).unwrap();
+        assert_eq!(again, vec!["gone".to_string()]);
     }
 
     #[cfg(unix)]
