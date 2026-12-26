@@ -157,6 +157,24 @@ impl WebSearchTool {
                 Ok(parse_keenable(&value))
             }
             Backend::Parallel => self.fetch_parallel(backend.endpoint(), query).await,
+            Backend::Firecrawl => {
+                // Keyless by default; an optional key (web.search_keys.firecrawl or
+                // FIRECRAWL_API_KEY) is sent as a bearer token.
+                let key = key.map(str::to_string).or_else(|| {
+                    std::env::var("FIRECRAWL_API_KEY")
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                });
+                let body = serde_json::json!({ "query": query, "limit": limit });
+                let bearer = key.map(|key| format!("Bearer {key}"));
+                let headers: Vec<(&str, &str)> = match bearer.as_deref() {
+                    Some(bearer) => vec![("Authorization", bearer)],
+                    None => Vec::new(),
+                };
+                let value = self.post_json(backend.endpoint(), body, &headers).await?;
+                Ok(parse_firecrawl(&value))
+            }
             Backend::Serper => {
                 let body = serde_json::json!({ "q": query, "num": limit });
                 let value = self
@@ -371,6 +389,7 @@ enum Backend {
     Tavily,
     Keenable,
     Parallel,
+    Firecrawl,
     Serper,
     BraveApi,
     Brave,
@@ -386,6 +405,7 @@ impl Backend {
             "tavily" => Some(Self::Tavily),
             "keenable" => Some(Self::Keenable),
             "parallel" => Some(Self::Parallel),
+            "firecrawl" => Some(Self::Firecrawl),
             "serper" => Some(Self::Serper),
             "brave-api" | "brave_api" => Some(Self::BraveApi),
             "brave" => Some(Self::Brave),
@@ -402,6 +422,7 @@ impl Backend {
             Self::Tavily => "tavily",
             Self::Keenable => "keenable",
             Self::Parallel => "parallel",
+            Self::Firecrawl => "firecrawl",
             Self::Serper => "serper",
             Self::BraveApi => "brave-api",
             Self::Brave => "brave",
@@ -417,6 +438,7 @@ impl Backend {
             Self::Tavily => "https://api.tavily.com/search",
             Self::Keenable => "https://api.keenable.ai/v1/search/public",
             Self::Parallel => PARALLEL_ENDPOINT,
+            Self::Firecrawl => "https://api.firecrawl.dev/v2/search",
             Self::Serper => "https://google.serper.dev/search",
             Self::BraveApi => "https://api.search.brave.com/res/v1/web/search",
             Self::Brave => "https://search.brave.com/search",
@@ -619,6 +641,19 @@ fn parse_keenable(value: &serde_json::Value) -> Vec<SearchHit> {
         }
     }
     hits
+}
+
+/// Firecrawl: `data.web[]` with `title`, `url`, `description`.
+fn parse_firecrawl(value: &serde_json::Value) -> Vec<SearchHit> {
+    json_hits(
+        value,
+        &["data", "web"],
+        HitFields {
+            title: &["title"],
+            url: &["url"],
+            snippet: &["description"],
+        },
+    )
 }
 
 /// Serper: `organic[]` with `title`, `link`, `snippet`.
@@ -1074,6 +1109,27 @@ mod tests {
         assert_eq!(hits[2].snippet.chars().count(), 400);
         assert!(parse_serper(&value).is_empty());
         assert!(parse_brave_api(&value).is_empty());
+    }
+
+    #[test]
+    fn firecrawl_is_opt_in_keyless_and_parses_web_results() {
+        assert_eq!(Backend::from_name("Firecrawl"), Some(Backend::Firecrawl));
+        assert!(Backend::Firecrawl.key_env().is_none());
+        assert_eq!(
+            Backend::Firecrawl.endpoint(),
+            "https://api.firecrawl.dev/v2/search"
+        );
+        let defaults = WebSearchTool::new(WebConfig::default()).plan().0;
+        assert!(!defaults.contains(&Backend::Firecrawl));
+        let value = serde_json::json!({ "success": true, "data": { "web": [
+            { "title": "A", "url": "https://a.example", "description": "desc a" },
+            { "title": "B", "url": "https://b.example", "description": "" },
+        ]}});
+        let hits = parse_firecrawl(&value);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].snippet, "desc a");
+        assert!(parse_firecrawl(&serde_json::json!({ "success": true })).is_empty());
+        assert!(parse_keenable(&value).is_empty());
     }
 
     #[tokio::test]

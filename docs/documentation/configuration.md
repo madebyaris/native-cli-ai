@@ -222,6 +222,7 @@ search_backends = ["keenable", "exa", "tavily", "serper", "brave-api", "brave", 
 [web.search_keys]
 # Optional. Keyed APIs without keys are skipped, not reported as failures.
 # keenable  = "..."   # optional; or KEENABLE_API_KEY
+# firecrawl = "..."   # optional; or FIRECRAWL_API_KEY
 # exa       = "..."   # or EXA_API_KEY
 tavily    = "tvly-..."
 serper    = "..."
@@ -234,6 +235,7 @@ brave-api = "..."
 |---|---|---|---|
 | `keenable` | no (optional) | `KEENABLE_API_KEY` | Primary keyless search API; a key selects its authenticated endpoint |
 | `parallel` | no | — | Opt-in search through Parallel's public MCP server |
+| `firecrawl` | no (optional) | `FIRECRAWL_API_KEY` | Opt-in [Firecrawl](https://firecrawl.dev) Search; works without a key, and a key is sent when set |
 | `exa` | yes | `EXA_API_KEY` | Neural search with extracted highlights |
 | `tavily` | yes | `TAVILY_API_KEY` | `search_depth = "basic"` |
 | `serper` | yes | `SERPER_API_KEY` | Google results via Serper |
