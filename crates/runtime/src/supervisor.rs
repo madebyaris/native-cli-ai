@@ -2,6 +2,7 @@ use crate::context_manager::{ContextManager, ContextManagerConfig, ContextStats}
 use crate::ipc::{IpcHandle, IpcServer};
 use crate::last_session::LastSessionStore;
 use crate::memory_store::{MemoryNote, MemoryState, MemoryStore};
+use crate::model_limits::ModelLimits;
 use crate::model_limits_api;
 use crate::pty::PtyManager;
 use crate::session_store::SessionStore;
@@ -33,6 +34,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -40,6 +42,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub type ApprovalPendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalVerdict>>>>;
 pub type QuestionPendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<QuestionSelection>>>>;
 type EventFanoutCallback = Box<dyn Fn(&EventEnvelope) + Send>;
+
+/// How long a turn with a large prompt waits for the background
+/// context-window lookup before proceeding with the built-in window.
+const LARGE_PROMPT_LIMITS_WAIT: Duration = Duration::from_secs(2);
 
 /// The parent state a sub-agent starts from.
 #[derive(Debug, Clone, Default)]
@@ -84,6 +90,9 @@ pub struct Supervisor {
     config: NcaConfig,
     hooks: Option<HookRunner>,
     context_manager: ContextManager,
+    /// Live context-window lookup started at creation; applied when the
+    /// next turn starts, so session creation never waits on the network.
+    limits_join: Option<tokio::task::JoinHandle<ModelLimits>>,
     last_summary_at_tokens: usize,
 }
 
@@ -291,13 +300,16 @@ impl Supervisor {
         agent.set_price_overrides(config.pricing.clone());
         agent.set_provider_kind(config.provider.default);
 
-        let context_manager = if prepare_prompt {
-            Self::make_context_manager(&config, &config.model.default_model).await
+        let (context_manager, limits_join) = if prepare_prompt {
+            Self::make_context_manager_initial(&config, &config.model.default_model)
         } else {
             // Resume rebuilds the manager after the saved model and messages are restored.
-            ContextManager::new(
-                ContextManagerConfig::default(),
-                config.model.default_model.clone(),
+            (
+                ContextManager::new(
+                    ContextManagerConfig::default(),
+                    config.model.default_model.clone(),
+                ),
+                None,
             )
         };
         // Hard-cap the provider request view at the resolved model window.
@@ -337,6 +349,7 @@ impl Supervisor {
             config,
             hooks: hook_runner,
             context_manager,
+            limits_join,
             last_summary_at_tokens: 0,
         };
         if prepare_prompt {
@@ -437,7 +450,10 @@ impl Supervisor {
         if let Ok(mut guard) = sup.todos.lock() {
             *guard = loaded.todos;
         }
-        sup.context_manager = Self::make_context_manager(&sup.config, &sup.model).await;
+        let (context_manager, limits_join) =
+            Self::make_context_manager_initial(&sup.config, &sup.model);
+        sup.context_manager = context_manager;
+        sup.limits_join = limits_join;
         let window = sup.context_manager.config().context_window_target;
         sup.agent.set_request_token_budget(Some(window));
         sup.refresh_system_prompt();
@@ -496,6 +512,10 @@ impl Supervisor {
         // Refresh dynamic harness (env / todos / memory) before every turn.
         self.refresh_system_prompt();
 
+        // Pick up the provider's real context window if the background
+        // lookup has landed; a large prompt may wait briefly for it.
+        self.apply_pending_model_limits(prompt).await;
+
         // Check context before running turn
         self.maybe_compact_context().await;
 
@@ -527,8 +547,15 @@ impl Supervisor {
         self.perform_auto_summarize().await
     }
 
-    async fn make_context_manager(config: &NcaConfig, model: &str) -> ContextManager {
-        let model_limits = model_limits_api::resolve_model_limits(config, model).await;
+    /// Context manager for a new or resumed session, without waiting on the
+    /// network: the disk-cached or built-in window is used at once. When the
+    /// provider has not answered yet, the lookup runs in the background and
+    /// is applied at the next turn (`apply_pending_model_limits`).
+    fn make_context_manager_initial(
+        config: &NcaConfig,
+        model: &str,
+    ) -> (ContextManager, Option<tokio::task::JoinHandle<ModelLimits>>) {
+        let (model_limits, needs_lookup) = model_limits_api::initial_model_limits(config, model);
         let context_window = if config.memory.context.auto_detect_context_window {
             tracing::info!(
                 "Context window target for {}: {} tokens",
@@ -540,6 +567,13 @@ impl Supervisor {
             config.memory.context.context_window_target
         };
 
+        let limits_join = needs_lookup.then(|| {
+            let config = config.clone();
+            let model = model.to_string();
+            tokio::spawn(
+                async move { model_limits_api::resolve_model_limits(&config, &model).await },
+            )
+        });
         let context_config = ContextManagerConfig {
             context_window_target: context_window,
             max_retained_messages: config.memory.context.max_retained_messages,
@@ -547,7 +581,63 @@ impl Supervisor {
             enable_auto_summarize: config.memory.context.enable_auto_summarize,
             max_message_chars_for_summary: 10000,
         };
-        ContextManager::new(context_config, model.to_string())
+        (
+            ContextManager::new(context_config, model.to_string()),
+            limits_join,
+        )
+    }
+
+    /// Apply the background context-window lookup when it has landed. A
+    /// prompt that is large next to the current (built-in) window waits
+    /// briefly for the lookup, so the prompt is not fitted against a wrong
+    /// window; ordinary prompts never wait.
+    async fn apply_pending_model_limits(&mut self, prompt: &str) {
+        let Some(mut join) = self.limits_join.take() else {
+            return;
+        };
+        if join.is_finished() {
+            match join.await {
+                Ok(limits) => self.apply_model_limits(limits),
+                Err(error) => {
+                    tracing::warn!(error = %error, "context-window lookup task failed");
+                }
+            }
+            return;
+        }
+        if !prompt_is_large_for_window(prompt, self.context_manager.config().context_window_target)
+        {
+            self.limits_join = Some(join);
+            return;
+        }
+        match tokio::time::timeout(LARGE_PROMPT_LIMITS_WAIT, &mut join).await {
+            Ok(Ok(limits)) => self.apply_model_limits(limits),
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, "context-window lookup task failed");
+            }
+            Err(_) => {
+                tracing::debug!(
+                    "context-window lookup still in flight; keeping the current window for this turn"
+                );
+                self.limits_join = Some(join);
+            }
+        }
+    }
+
+    /// Point the context manager and the agent token budget at a resolved window.
+    fn apply_model_limits(&mut self, limits: ModelLimits) {
+        if !self.config.memory.context.auto_detect_context_window || limits.context_window == 0 {
+            return;
+        }
+        let mut config = self.context_manager.config().clone();
+        config.context_window_target = limits.context_window;
+        self.context_manager = ContextManager::new(config, self.model.clone());
+        self.agent
+            .set_request_token_budget(Some(limits.context_window));
+        tracing::info!(
+            model = %self.model,
+            context_window = limits.context_window,
+            "context window updated from the provider lookup"
+        );
     }
 
     /// Check if context needs attention or summarization.
@@ -1014,6 +1104,20 @@ impl Supervisor {
         self.rebuild_context_manager_sync();
         let window = self.context_manager.config().context_window_target;
         self.agent_mut().set_request_token_budget(Some(window));
+        // Any pending lookup was for the previous model; start a fresh
+        // background lookup for this one instead of waiting on the network.
+        self.limits_join = None;
+        if self.config.memory.context.auto_detect_context_window {
+            let (_, needs_lookup) =
+                model_limits_api::initial_model_limits(&self.config, &self.model);
+            if needs_lookup {
+                let config = self.config.clone();
+                let model = self.model.clone();
+                self.limits_join = Some(tokio::spawn(async move {
+                    model_limits_api::resolve_model_limits(&config, &model).await
+                }));
+            }
+        }
         self.refresh_system_prompt();
         Ok(())
     }
@@ -1024,7 +1128,7 @@ impl Supervisor {
         let window = if ctx.context_window_target > 0 {
             ctx.context_window_target
         } else {
-            // Match `make_context_manager`: the model table, not a fixed 128k,
+            // Match `make_context_manager_initial`: the model table, not a fixed 128k,
             // so a 1M-token model is not silently capped and a 32k model is
             // not silently overflowed.
             crate::model_limits::detect_context_window(&self.model)
@@ -1122,6 +1226,13 @@ impl Supervisor {
             hooks.run_best_effort(event, None, &payload).await;
         }
     }
+}
+
+/// Whether `prompt` is large next to `window`, estimated at ~4 chars per
+/// token (matching `ContextManager::estimate_tokens`). Only such prompts
+/// may wait for the background context-window lookup.
+fn prompt_is_large_for_window(prompt: &str, window: usize) -> bool {
+    window > 0 && prompt.len() / 4 > window / 2
 }
 
 fn truncate_child_detail(s: &str, max_chars: usize) -> String {
@@ -2423,6 +2534,161 @@ mod tests {
 
         assert!(!prompt.contains("## Recommended Skills"));
         assert!(!prompt.contains("invoke_skill before starting"));
+    }
+
+    /// Serves `GET /v1/models` only once the gate opens; connections accepted
+    /// before that hang, like a stalled provider. Returns the base URL, the
+    /// gate, and a request counter.
+    async fn gated_model_server(
+        context_length: u64,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body =
+            format!(r#"{{"data":[{{"id":"test-model","context_length":{context_length}}}]}}"#);
+        tokio::spawn({
+            let gate = Arc::clone(&gate);
+            let requests = Arc::clone(&requests);
+            async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let gate = Arc::clone(&gate);
+                    let body = body.clone();
+                    tokio::spawn(async move {
+                        let mut buffer = [0u8; 4096];
+                        let _ = socket.read(&mut buffer).await;
+                        while !gate.load(Ordering::SeqCst) {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        let _ = socket
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    });
+                }
+            }
+        });
+        (base, gate, requests)
+    }
+
+    fn gated_config(base: &str) -> NcaConfig {
+        let mut config = NcaConfig::default();
+        config.provider.default = nca_common::config::ProviderKind::Custom;
+        config.provider.custom.base_url = base.to_string();
+        config.provider.custom.api_key = Some("test-key".into());
+        config.provider.custom.model = "test-model".into();
+        config.provider.custom.compatibility = nca_common::config::ProviderCompatibility::OpenAi;
+        config.model.default_model = "test-model".into();
+        config
+    }
+
+    async fn gated_supervisor(base: &str, workspace: &std::path::Path) -> Supervisor {
+        Supervisor::create(SupervisorConfig {
+            config: gated_config(base),
+            workspace_root: workspace.to_path_buf(),
+            state_root: None,
+            safe_mode: false,
+            interactive_approvals: false,
+            session_id: Some("gated-test".into()),
+            approval_handler: None,
+            orchestration_context: None,
+            enable_ipc: false,
+        })
+        .await
+        .expect("create supervisor")
+    }
+
+    #[test]
+    fn large_prompt_guard_matches_half_the_window() {
+        assert!(!prompt_is_large_for_window("hello", 200_000));
+        // ~99,999 tokens is not large next to a 200k window; ~100,001 is.
+        assert!(!prompt_is_large_for_window(&"x".repeat(399_999), 200_000));
+        assert!(prompt_is_large_for_window(&"x".repeat(400_004), 200_000));
+        assert!(!prompt_is_large_for_window("x", 0));
+    }
+
+    #[tokio::test]
+    async fn create_never_waits_for_a_hung_provider_and_the_next_turn_applies_the_live_window() {
+        let _env = NCA_HOME_LOCK.lock().await;
+        let home = tempfile::tempdir().expect("home");
+        unsafe { std::env::set_var("NCA_HOME", home.path()) };
+        let (base, gate, _requests) = gated_model_server(424_242).await;
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // The models endpoint hangs until the gate opens; creation must not.
+        let started = std::time::Instant::now();
+        let mut sup = gated_supervisor(&base, temp.path()).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "create waited {:?} on a hung provider",
+            started.elapsed()
+        );
+        // Built-in fallback for an unknown model until the lookup lands.
+        assert_eq!(sup.context_stats().context_window, 200_000);
+        assert_eq!(sup.agent().request_token_budget(), Some(200_000));
+
+        // An ordinary prompt never waits for the in-flight lookup.
+        let started = std::time::Instant::now();
+        sup.apply_pending_model_limits("hello").await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert_eq!(sup.context_stats().context_window, 200_000);
+
+        gate.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sup.context_stats().context_window != 424_242 {
+            sup.apply_pending_model_limits("hello again").await;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live window was never applied"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sup.agent().request_token_budget(), Some(424_242));
+        unsafe { std::env::remove_var("NCA_HOME") };
+    }
+
+    #[tokio::test]
+    async fn a_large_first_prompt_waits_for_the_live_window_instead_of_the_fallback() {
+        let _env = NCA_HOME_LOCK.lock().await;
+        let home = tempfile::tempdir().expect("home");
+        unsafe { std::env::set_var("NCA_HOME", home.path()) };
+        let (base, gate, _requests) = gated_model_server(424_242).await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut sup = gated_supervisor(&base, temp.path()).await;
+        assert_eq!(sup.context_stats().context_window, 200_000);
+
+        // ~150k tokens next to a 200k fallback window: the lookup is given a
+        // brief chance to land before the prompt is fitted.
+        let huge = "x".repeat(600_000);
+        let opener = Arc::clone(&gate);
+        let started = std::time::Instant::now();
+        tokio::join!(sup.apply_pending_model_limits(&huge), async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            opener.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(100),
+            "large prompt did not wait for the lookup: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(sup.context_stats().context_window, 424_242);
+        assert_eq!(sup.agent().request_token_budget(), Some(424_242));
+        unsafe { std::env::remove_var("NCA_HOME") };
     }
 }
 

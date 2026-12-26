@@ -25,12 +25,6 @@ use tokio::sync::Mutex;
 
 const DEFAULT_MAX_LIVE_SESSIONS: usize = 3;
 
-/// How long a session response waits for the model catalog when none is saved
-/// yet (the first run of the day). Clients such as T3 Code read the model list
-/// from this response only, so a short wait here beats a wrong picker. With a
-/// saved list the response does not wait at all.
-const CATALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
 pub struct AcpOptions {
     pub model: Option<String>,
     pub safe: bool,
@@ -187,7 +181,7 @@ impl AcpServer {
         {
             Ok(slot) => {
                 let (_, _, mode) = slot.config_snapshot().await;
-                slot.load_model_catalog(CATALOG_WAIT).await;
+                slot.load_model_catalog().await;
                 let response = NewSessionResponse::new(slot.id.clone())
                     .modes(options::session_modes(mode))
                     .config_options(slot.config_options().await);
@@ -261,7 +255,7 @@ impl AcpServer {
             Ok((config, model, mode)) => {
                 let slot = self.session(&session_id).await;
                 if let Some(slot) = &slot {
-                    slot.load_model_catalog(CATALOG_WAIT).await;
+                    slot.load_model_catalog().await;
                 }
                 let config_options = match &slot {
                     Some(slot) => slot.config_options().await,

@@ -135,23 +135,15 @@ impl SessionSlot {
         crate::options::config_options(&config, &model, mode, &catalog)
     }
 
-    /// Load the provider's model list if it arrives within `wait`. Returns
-    /// without it otherwise; `refresh_model_catalog` then fills it in later.
-    pub async fn load_model_catalog(&self, wait: Duration) {
+    /// Fill the picker from the catalog saved by an earlier process (or
+    /// built-in ids) without touching the network, so `session/new`
+    /// answers at once even while a provider lookup is still in flight.
+    /// `refresh_model_catalog` pushes the live list afterwards.
+    pub async fn load_model_catalog(&self) {
         let config = self.config.lock().await.clone();
-        // A list saved by an earlier process answers at once; the background
-        // refresh then replaces it with the live one.
         let saved = nca_runtime::model_limits_api::cached_provider_model_ids(&config);
-        if !saved.is_empty() {
-            *self.model_catalog.lock().await = saved;
-            return;
-        }
-        // Built-in MiniMax ids are local. Other providers refresh in the
-        // background so session/new does not wait on the network.
-        let ids = nca_runtime::model_limits_api::fetch_provider_model_ids(&config);
-        if let Ok(ids) = tokio::time::timeout(wait.min(Duration::from_millis(15)), ids).await
-            && !ids.is_empty()
-        {
+        let ids = initial_catalog(&config, saved);
+        if !ids.is_empty() {
             *self.model_catalog.lock().await = ids;
         }
     }
@@ -545,6 +537,16 @@ impl SessionSlot {
             update,
         ));
     }
+}
+
+/// The model list a session starts with: the catalog saved by an earlier
+/// process, else built-in ids that need no network. Empty means the picker
+/// falls back to the configured names until the background refresh lands.
+fn initial_catalog(config: &NcaConfig, saved: Vec<String>) -> Vec<String> {
+    if !saved.is_empty() {
+        return saved;
+    }
+    nca_runtime::model_limits_api::builtin_provider_model_ids(config)
 }
 
 fn command_text(blocks: &[ContentBlock]) -> Option<String> {
@@ -1369,5 +1371,27 @@ mod tests {
         std::fs::write(dir.path().join("big.txt"), big).expect("write big");
         let oversized = read_linked_file(Path::new("big.txt"), dir.path()).await;
         assert_eq!(oversized, "file:big.txt");
+    }
+
+    #[test]
+    fn initial_catalog_prefers_saved_ids_then_built_in_ids_without_network() {
+        // No network is involved in picking the starting list: a provider
+        // whose catalog only comes from its API starts empty (the picker
+        // then shows the configured names until the background refresh).
+        let mut config = NcaConfig::default();
+        config.provider.default = nca_common::config::ProviderKind::Custom;
+        assert_eq!(
+            initial_catalog(&config, vec!["saved-model".into()]),
+            ["saved-model"]
+        );
+        assert!(initial_catalog(&config, Vec::new()).is_empty());
+
+        // MiniMax ships built-in ids, and a saved list still wins over them.
+        config.provider.default = nca_common::config::ProviderKind::MiniMax;
+        assert_eq!(
+            initial_catalog(&config, Vec::new()),
+            ["MiniMax-M3.1-Flash", "MiniMax-M2.5", "MiniMax-M2.7"]
+        );
+        assert_eq!(initial_catalog(&config, vec!["saved".into()]), ["saved"]);
     }
 }
