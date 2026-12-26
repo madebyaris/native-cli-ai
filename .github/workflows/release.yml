@@ -80,13 +80,27 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config
+          sudo apt-get install -y libssl-dev pkg-config valgrind lld
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
 
+      # P2.1: Linux targets run on native runners (x86_64 on ubuntu-latest,
+      # aarch64 on ubuntu-24.04-arm), so the ordered build profiles natively
+      # under valgrind/callgrind and links with lld --symbol-ordering-file.
+      # macOS and Windows keep the plain build below.
+      - name: Build (ordered, Linux)
+        if: runner.os == 'Linux'
+        env:
+          P21_TARGET: ${{ matrix.target }}
+        run: |
+          bash scripts/release/build/ordered-build.sh . "$RUNNER_TEMP/ordered"
+          mkdir -p "target/${{ matrix.target }}/release"
+          cp "$RUNNER_TEMP/ordered/nca" "target/${{ matrix.target }}/release/nca"
+
       - name: Build
+        if: runner.os != 'Linux'
         run: cargo build --release --target ${{ matrix.target }} -p nca-cli
 
       - name: Package

@@ -28,3 +28,10 @@ Thumbs.db
 
 # for testing agent build stuff
 for-test/
+# Python caches
+__pycache__/
+
+# P2.1 generated build artifacts (regenerated per release build; never commit)
+order.txt
+order.*.txt
+callgrind.out.*
