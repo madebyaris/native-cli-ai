@@ -16,6 +16,7 @@ tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 chrono = { version = "0.4", features = ["serde", "clock"] }
+crc32fast = "1.5"
 portable-pty = "0.9"
 ignore = "0.4"
 walkdir = "2"

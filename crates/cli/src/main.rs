@@ -1338,13 +1338,49 @@ fn list_sessions_sync(
     search: Option<String>,
     limit: usize,
 ) -> anyhow::Result<()> {
-    use nca_common::session::SessionStatus;
-
     let store = nca_runtime::session_store::SessionStore::new(resolve_sessions_dir_for_read(
         config,
         workspace_root,
     ));
-    let (mut sessions, mut unreadable) = store.list_snapshots_sync().map_err(anyhow::Error::msg)?;
+    // Short unfiltered listings come from the recent page when it is still
+    // valid; anything filtered (or over one page) does the full check.
+    let recent_page = if status_filter.is_none()
+        && since_hours.is_none()
+        && search.is_none()
+        && limit <= nca_runtime::session_index::RECENT_PAGE_CAP
+    {
+        store.list_snapshots_recent_sync(limit)
+    } else {
+        None
+    };
+    let (mut sessions, mut unreadable) = match recent_page {
+        Some(page) => (page.snapshots, page.unreadable),
+        None => {
+            let (mut sessions, unreadable) =
+                store.list_snapshots_sync().map_err(anyhow::Error::msg)?;
+            apply_session_filters(&mut sessions, status_filter, since_hours, search.as_deref());
+            (sessions, unreadable)
+        }
+    };
+
+    sessions.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    sessions.truncate(limit);
+    unreadable.sort();
+    print_sessions(sessions, unreadable, json)
+}
+
+fn apply_session_filters(
+    sessions: &mut Vec<nca_common::session::SessionSnapshot>,
+    status_filter: Option<SessionStatusFilter>,
+    since_hours: Option<u32>,
+    search: Option<&str>,
+) {
+    use nca_common::session::SessionStatus;
 
     // Apply status filter
     if let Some(status) = status_filter {
@@ -1374,18 +1410,13 @@ fn list_sessions_sync(
                 || s.model.to_lowercase().contains(&pattern_lower)
         });
     }
+}
 
-    sessions.sort_by(|left, right| {
-        right
-            .updated_at
-            .cmp(&left.updated_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-
-    // Apply limit
-    sessions.truncate(limit);
-    unreadable.sort();
-
+fn print_sessions(
+    sessions: Vec<nca_common::session::SessionSnapshot>,
+    unreadable: Vec<String>,
+    json: bool,
+) -> anyhow::Result<()> {
     if json {
         print_json(
             &SessionListOutput {
