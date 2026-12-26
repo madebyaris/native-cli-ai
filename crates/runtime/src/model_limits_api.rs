@@ -88,6 +88,47 @@ pub async fn resolve_model_limits(config: &NcaConfig, model: &str) -> ModelLimit
     resolve_model_limits_in(config, model, disk_cache_path().as_deref()).await
 }
 
+/// The limits to use right away at session creation: a fresh disk-cached
+/// window when one is saved, otherwise the built-in table. Never touches the
+/// network, so `session/new` cannot wait on the provider. The second value
+/// is `false` when no background lookup is needed either (lookups disabled,
+/// a fresh cache entry, or a remembered "provider has no window" answer).
+pub fn initial_model_limits(config: &NcaConfig, model: &str) -> (ModelLimits, bool) {
+    initial_model_limits_in(config, model, disk_cache_path().as_deref())
+}
+
+fn initial_model_limits_in(
+    config: &NcaConfig,
+    model: &str,
+    cache_file: Option<&Path>,
+) -> (ModelLimits, bool) {
+    let static_limits = ModelLimits::for_model(model);
+    if !api_lookup_enabled(config) {
+        return (static_limits, false);
+    }
+    let key = limits_cache_key(config, model);
+    if let Some(cached) = cache_file.and_then(|path| read_disk_cache(path, &key)) {
+        return (cached, false);
+    }
+    if negative_cached(&key) || cache_file.is_some_and(|path| read_disk_negative(path, &key)) {
+        return (static_limits, false);
+    }
+    (static_limits, true)
+}
+
+/// Model ids known without touching the network (MiniMax ships a built-in
+/// list). Empty for providers whose catalog only comes from their API.
+pub fn builtin_provider_model_ids(config: &NcaConfig) -> Vec<String> {
+    match config.provider.default {
+        ProviderKind::MiniMax => vec![
+            "MiniMax-M3.1-Flash".into(),
+            "MiniMax-M2.5".into(),
+            "MiniMax-M2.7".into(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// `resolve_model_limits` with the cache file given explicitly, so tests need no environment.
 async fn resolve_model_limits_in(
     config: &NcaConfig,
@@ -103,6 +144,11 @@ async fn resolve_model_limits_in(
         tracing::debug!(model = %model, "context window from the disk cache");
         return cached;
     }
+    // The provider already reported no usable window (or failed): do not ask
+    // again until the negative entry expires.
+    if negative_cached(&key) || cache_file.is_some_and(|path| read_disk_negative(path, &key)) {
+        return static_limits;
+    }
     match query_provider_limits(config, model).await {
         Some(cw) if cw > 0 => {
             tracing::info!(
@@ -114,12 +160,19 @@ async fn resolve_model_limits_in(
                 context_window: cw,
                 max_output_tokens: static_limits.max_output_tokens,
             };
+            clear_negative(&key);
             if let Some(path) = cache_file {
                 write_disk_cache(path, &key, &limits);
             }
             limits
         }
-        _ => static_limits,
+        _ => {
+            remember_negative(&key);
+            if let Some(path) = cache_file {
+                write_disk_negative(path, &key);
+            }
+            static_limits
+        }
     }
 }
 
@@ -224,12 +277,50 @@ fn limits_cache_key(config: &NcaConfig, model: &str) -> String {
 /// How long a resolved context window stays on disk before the provider is asked again.
 const DISK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+/// How long a "provider has no window" answer suppresses new lookups. Matches
+/// the in-memory catalog TTL: long enough that a provider which never
+/// reports a window is not re-asked at every session start, short enough
+/// that a transient outage is retried soon after.
+fn negative_ttl() -> Duration {
+    catalog_cache_ttl()
+}
+
+fn negative_cache() -> &'static Mutex<BTreeMap<String, Instant>> {
+    static CELL: OnceLock<Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn negative_cached(key: &str) -> bool {
+    let ttl = negative_ttl();
+    let Ok(mut guard) = negative_cache().lock() else {
+        return false;
+    };
+    guard.retain(|_, fetched_at| fetched_at.elapsed() < ttl);
+    guard.contains_key(key)
+}
+
+fn remember_negative(key: &str) {
+    if let Ok(mut guard) = negative_cache().lock() {
+        guard.insert(key.to_string(), Instant::now());
+    }
+}
+
+fn clear_negative(key: &str) {
+    if let Ok(mut guard) = negative_cache().lock() {
+        guard.remove(key);
+    }
+}
+
 /// One cached lookup, stored so the next run can skip the network call.
 #[derive(Debug, Serialize, Deserialize)]
 struct DiskEntry {
     context_window: usize,
     max_output_tokens: usize,
     fetched_at: u64,
+    /// The provider reported no usable window (or the lookup failed/returned
+    /// empty), so later runs skip the same fruitless lookup until expiry.
+    #[serde(default)]
+    negative: bool,
 }
 
 /// The disk cache file: `<product home>/cache/model-limits.json`.
@@ -249,40 +340,94 @@ fn read_disk_cache(path: &Path, key: &str) -> Option<ModelLimits> {
     let map: BTreeMap<String, DiskEntry> = serde_json::from_str(&text).ok()?;
     let entry = map.get(key)?;
     let age = unix_now().saturating_sub(entry.fetched_at);
-    (age < DISK_CACHE_TTL.as_secs()).then_some(ModelLimits {
-        context_window: entry.context_window,
-        max_output_tokens: entry.max_output_tokens,
-    })
+    (age < DISK_CACHE_TTL.as_secs() && !entry.negative && entry.context_window > 0).then_some(
+        ModelLimits {
+            context_window: entry.context_window,
+            max_output_tokens: entry.max_output_tokens,
+        },
+    )
 }
 
-/// Stores `limits` under `key` and drops expired entries. Failures are ignored, because the
-/// cache only saves time.
-fn write_disk_cache(path: &Path, key: &str, limits: &ModelLimits) {
-    let now = unix_now();
-    let mut map: BTreeMap<String, DiskEntry> = std::fs::read_to_string(path)
+/// Whether `key` has a fresh "no window from this provider" entry.
+fn read_disk_negative(path: &Path, key: &str) -> bool {
+    let Some(text) = std::fs::read_to_string(path).ok() else {
+        return false;
+    };
+    let Some(map) = serde_json::from_str::<BTreeMap<String, DiskEntry>>(&text).ok() else {
+        return false;
+    };
+    let Some(entry) = map.get(key) else {
+        return false;
+    };
+    entry.negative && unix_now().saturating_sub(entry.fetched_at) < negative_ttl().as_secs()
+}
+
+fn read_disk_map(path: &Path) -> BTreeMap<String, DiskEntry> {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    map.retain(|_, entry| now.saturating_sub(entry.fetched_at) < DISK_CACHE_TTL.as_secs());
-    map.insert(
-        key.to_string(),
-        DiskEntry {
-            context_window: limits.context_window,
-            max_output_tokens: limits.max_output_tokens,
-            fetched_at: now,
-        },
-    );
+        .unwrap_or_default()
+}
+
+fn retain_fresh_limits(map: &mut BTreeMap<String, DiskEntry>, now: u64) {
+    let negative_secs = negative_ttl().as_secs();
+    map.retain(|_, entry| {
+        let ttl = if entry.negative {
+            negative_secs
+        } else {
+            DISK_CACHE_TTL.as_secs()
+        };
+        now.saturating_sub(entry.fetched_at) < ttl
+    });
+}
+
+fn write_disk_map(path: &Path, map: &BTreeMap<String, DiskEntry>) {
     let Some(dir) = path.parent() else { return };
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
     // Write a temporary file and rename it, so a reader never sees a half-written cache.
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if let Ok(text) = serde_json::to_string(&map)
+    if let Ok(text) = serde_json::to_string(map)
         && std::fs::write(&tmp, text).is_ok()
     {
         let _ = std::fs::rename(&tmp, path);
     }
+}
+
+/// Stores `limits` under `key` and drops expired entries. Failures are ignored, because the
+/// cache only saves time.
+fn write_disk_cache(path: &Path, key: &str, limits: &ModelLimits) {
+    let now = unix_now();
+    let mut map = read_disk_map(path);
+    retain_fresh_limits(&mut map, now);
+    map.insert(
+        key.to_string(),
+        DiskEntry {
+            context_window: limits.context_window,
+            max_output_tokens: limits.max_output_tokens,
+            fetched_at: now,
+            negative: false,
+        },
+    );
+    write_disk_map(path, &map);
+}
+
+/// Records that the provider reported no usable window for `key`.
+fn write_disk_negative(path: &Path, key: &str) {
+    let now = unix_now();
+    let mut map = read_disk_map(path);
+    retain_fresh_limits(&mut map, now);
+    map.insert(
+        key.to_string(),
+        DiskEntry {
+            context_window: 0,
+            max_output_tokens: 0,
+            fetched_at: now,
+            negative: true,
+        },
+    );
+    write_disk_map(path, &map);
 }
 
 /// The shared HTTP client with the time limit and User-Agent used for model lookups.
@@ -691,11 +836,7 @@ async fn fetch_provider_model_ids_live(config: &NcaConfig) -> Vec<String> {
         ProviderKind::Anthropic => fetch_anthropic_model_ids(&client, config).await,
         ProviderKind::OpenAi => fetch_openai_model_ids(&client, config).await,
         ProviderKind::Custom => fetch_custom_model_ids(&client, config).await,
-        ProviderKind::MiniMax => vec![
-            "MiniMax-M3.1-Flash".into(),
-            "MiniMax-M2.5".into(),
-            "MiniMax-M2.7".into(),
-        ],
+        ProviderKind::MiniMax => builtin_provider_model_ids(config),
         ProviderKind::Alibaba => fetch_alibaba_model_ids(&client, config).await,
         ProviderKind::CommandCode => fetch_commandcode_model_ids(&client, config).await,
     }
@@ -1231,5 +1372,120 @@ mod disk_cache_tests {
         write_catalog_disk(&path, "k", &ids);
         assert_eq!(read_catalog_disk(&path, "k"), ids);
         assert!(read_catalog_disk(&path, "other").is_empty());
+    }
+
+    #[test]
+    fn disk_negative_entries_never_read_as_limits_and_expire() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("cache").join("model-limits.json");
+        assert!(!read_disk_negative(&path, "k"));
+        write_disk_negative(&path, "k");
+        assert!(read_disk_negative(&path, "k"));
+        assert!(read_disk_cache(&path, "k").is_none());
+
+        // A positive write replaces the negative entry.
+        write_disk_cache(
+            &path,
+            "k",
+            &ModelLimits {
+                context_window: 123_000,
+                max_output_tokens: 1024,
+            },
+        );
+        assert!(!read_disk_negative(&path, "k"));
+        assert_eq!(
+            read_disk_cache(&path, "k")
+                .expect("fresh entry")
+                .context_window,
+            123_000
+        );
+
+        // An expired negative entry no longer suppresses lookups.
+        write_disk_negative(&path, "stale");
+        let mut map: BTreeMap<String, DiskEntry> =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        map.get_mut("stale").expect("entry").fetched_at = 0;
+        std::fs::write(&path, serde_json::to_string(&map).expect("json")).expect("write");
+        assert!(!read_disk_negative(&path, "stale"));
+    }
+
+    fn custom_openai_config(base: String) -> NcaConfig {
+        let mut config = NcaConfig::default();
+        config.provider.default = ProviderKind::Custom;
+        config.provider.custom.base_url = base;
+        config.provider.custom.api_key = Some("test-key".into());
+        config.provider.custom.compatibility = ProviderCompatibility::OpenAi;
+        config
+    }
+
+    #[tokio::test]
+    async fn initial_limits_never_wait_for_a_slow_provider() {
+        // The provider takes 5s to answer; session creation must not wait.
+        let (base, _requests) = model_list_server(
+            "200 OK",
+            r#"{"data":[{"id":"test-model","context_length":999000}]}"#,
+            Duration::from_secs(5),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("model-limits.json");
+        let config = custom_openai_config(base);
+
+        let started = Instant::now();
+        let (limits, needs_lookup) = initial_model_limits_in(&config, "test-model", Some(&path));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "initial limits waited {:?}",
+            started.elapsed()
+        );
+        assert!(needs_lookup, "a background lookup is still owed");
+        // Built-in fallback for an unknown model.
+        assert_eq!(limits.context_window, 200_000);
+    }
+
+    #[tokio::test]
+    async fn resolve_returns_the_live_window_then_serves_it_from_disk() {
+        let (base, requests) = model_list_server(
+            "200 OK",
+            r#"{"data":[{"id":"test-model","context_length":999000}]}"#,
+            Duration::from_millis(50),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("model-limits.json");
+        let config = custom_openai_config(base);
+
+        let limits = resolve_model_limits_in(&config, "test-model", Some(&path)).await;
+        assert_eq!(limits.context_window, 999_000);
+
+        let (initial, needs_lookup) = initial_model_limits_in(&config, "test-model", Some(&path));
+        assert!(!needs_lookup);
+        assert_eq!(initial.context_window, 999_000);
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_no_window_is_only_asked_once() {
+        let (base, requests) =
+            model_list_server("500 Internal Server Error", "", Duration::ZERO).await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("model-limits.json");
+        let config = custom_openai_config(base);
+
+        let first = resolve_model_limits_in(&config, "test-model", Some(&path)).await;
+        let second = resolve_model_limits_in(&config, "test-model", Some(&path)).await;
+        assert_eq!(
+            first.context_window,
+            ModelLimits::for_model("test-model").context_window
+        );
+        assert_eq!(second.context_window, first.context_window);
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the second resolve must use the negative cache, not the network"
+        );
+
+        let (_, needs_lookup) = initial_model_limits_in(&config, "test-model", Some(&path));
+        assert!(!needs_lookup, "a remembered miss owes no background lookup");
     }
 }
