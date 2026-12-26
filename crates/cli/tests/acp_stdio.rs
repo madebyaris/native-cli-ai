@@ -3,10 +3,10 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn write_workspace_config(workspace: &Path, base_url: &str) {
@@ -222,6 +222,27 @@ impl AcpClient {
                 return value["params"]["update"].clone();
             }
             self.notifications.push(value);
+        }
+    }
+
+    /// Close stdin (clean EOF) and wait for the process to exit on its own,
+    /// without the kill-on-drop fallback.
+    fn close_stdin_and_wait(&mut self) -> std::process::ExitStatus {
+        self.stdin.take();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = {
+                let mut child = self.child.lock().expect("child lock");
+                child.try_wait().expect("try_wait")
+            };
+            if let Some(status) = status {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "nca acp did not exit after stdin EOF"
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
@@ -1018,5 +1039,307 @@ fn compaction_updates_are_sent_when_the_client_supports_them() {
     assert!(
         statuses.iter().any(|status| status == "completed"),
         "expected a completed compaction, got {statuses:?}"
+    );
+}
+
+fn find_session_file(root: &Path, session_id: &str) -> PathBuf {
+    fn collect(dir: &Path, session_id: &str, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, session_id, found);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == format!("{session_id}.json").as_str())
+            {
+                found.push(path);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    collect(root, session_id, &mut found);
+    assert_eq!(
+        found.len(),
+        1,
+        "expected exactly one saved file for {session_id} under {}, got {found:?}",
+        root.display()
+    );
+    found.pop().expect("one session file")
+}
+
+fn saved_session_status(path: &Path) -> String {
+    let raw = std::fs::read_to_string(path).expect("read session file");
+    let value: Value = serde_json::from_str(&raw).expect("session file is JSON");
+    value["meta"]["status"]
+        .as_str()
+        .expect("status in session file")
+        .to_string()
+}
+
+fn sessions_json_status(workspace: &Path, home: &Path, session_id: &str) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_nca"))
+        .args(["sessions", "--json"])
+        .current_dir(workspace)
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env_remove("NCA_HOME")
+        .output()
+        .expect("run nca sessions");
+    assert!(
+        output.status.success(),
+        "nca sessions --json failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&output.stdout).expect("sessions --json output");
+    payload["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .find(|session| session["id"] == session_id)
+        .unwrap_or_else(|| panic!("{session_id} missing from sessions --json: {payload}"))["status"]
+        .as_str()
+        .expect("status in sessions --json")
+        .to_string()
+}
+
+#[test]
+fn clean_stdin_eof_marks_a_ran_session_completed() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    let base_url = spawn_sse_provider("Hello from ACP");
+    write_workspace_config(workspace.path(), &base_url);
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+
+    client.initialize();
+    let session_id = client.new_session(workspace.path());
+    assert_eq!(
+        client.prompt(&session_id, "say hello")["stopReason"],
+        "end_turn"
+    );
+
+    let status = client.close_stdin_and_wait();
+    assert!(status.success(), "clean EOF must exit 0, got {status:?}");
+
+    let file = find_session_file(home.path(), &session_id);
+    assert_eq!(
+        saved_session_status(&file),
+        "completed",
+        "saved session JSON after clean EOF"
+    );
+    let events = std::fs::read_to_string(file.with_file_name(format!("{session_id}.events.jsonl")))
+        .expect("read event log");
+    assert!(
+        events.contains("SessionEnded"),
+        "event log should record the session ending: {events}"
+    );
+    assert_eq!(
+        sessions_json_status(workspace.path(), home.path(), &session_id),
+        "completed",
+        "sessions --json after clean EOF"
+    );
+}
+
+#[test]
+fn clean_stdin_eof_marks_an_opened_only_session_completed() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    write_workspace_config(workspace.path(), "http://127.0.0.1:1");
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+
+    client.initialize();
+    let session_id = client.new_session(workspace.path());
+
+    let status = client.close_stdin_and_wait();
+    assert!(status.success(), "clean EOF must exit 0, got {status:?}");
+
+    let file = find_session_file(home.path(), &session_id);
+    assert_eq!(saved_session_status(&file), "completed");
+    assert_eq!(
+        sessions_json_status(workspace.path(), home.path(), &session_id),
+        "completed"
+    );
+}
+
+#[test]
+fn clean_stdin_eof_after_a_cancelled_turn_stays_cancelled() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    let base_url = hanging_provider();
+    write_workspace_config(workspace.path(), &base_url);
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+
+    client.initialize();
+    let session_id = client.new_session(workspace.path());
+
+    let id = client.next_id;
+    client.next_id += 1;
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "this never answers"}],
+        },
+    }));
+    std::thread::sleep(Duration::from_millis(300));
+    client.notify("session/cancel", json!({"sessionId": session_id}));
+    assert_eq!(client.read_until_response(id)["stopReason"], "cancelled");
+
+    let status = client.close_stdin_and_wait();
+    assert!(status.success(), "clean EOF must exit 0, got {status:?}");
+
+    let file = find_session_file(home.path(), &session_id);
+    assert_eq!(
+        saved_session_status(&file),
+        "cancelled",
+        "a cancelled turn must not be overwritten as completed"
+    );
+    assert_eq!(
+        sessions_json_status(workspace.path(), home.path(), &session_id),
+        "cancelled"
+    );
+}
+
+#[test]
+fn clean_stdin_eof_preserves_terminal_error_and_cancelled_sessions() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    let history = workspace.path().join("custom-sessions");
+    std::fs::create_dir_all(&history).expect("history dir");
+    write_workspace_config_with(
+        workspace.path(),
+        "http://127.0.0.1:1",
+        &format!("\n[session]\nhistory_dir = \"{}\"\n", history.display()),
+    );
+
+    let workspace_path = workspace.path().canonicalize().expect("workspace path");
+    for (id, status) in [
+        ("acp-eof-error", "error"),
+        ("acp-eof-cancelled", "cancelled"),
+    ] {
+        let body = json!({
+            "meta": {
+                "id": id,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "workspace": workspace_path,
+                "model": "acp-test-model",
+                "status": status
+            },
+            "messages": [],
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "estimated_cost_usd": 0.0
+        });
+        std::fs::write(history.join(format!("{id}.json")), body.to_string()).expect("seed session");
+    }
+
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+    client.initialize();
+    for id in ["acp-eof-error", "acp-eof-cancelled"] {
+        let result = client.request(
+            "session/load",
+            json!({"sessionId": id, "cwd": workspace.path(), "mcpServers": []}),
+        );
+        assert!(
+            result["modes"]["availableModes"].is_array(),
+            "load {id}: {result}"
+        );
+    }
+
+    let status = client.close_stdin_and_wait();
+    assert!(status.success(), "clean EOF must exit 0, got {status:?}");
+
+    assert_eq!(
+        saved_session_status(&history.join("acp-eof-error.json")),
+        "error"
+    );
+    assert_eq!(
+        saved_session_status(&history.join("acp-eof-cancelled.json")),
+        "cancelled"
+    );
+}
+
+#[test]
+fn clean_stdin_eof_after_a_failed_turn_stays_error() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    // Every reply is empty, so the turn fails loudly after its retries.
+    let base_url = spawn_scripted_provider(vec![]);
+    write_workspace_config(workspace.path(), &base_url);
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+
+    client.initialize();
+    let session_id = client.new_session(workspace.path());
+    let error = client.request_error(
+        "session/prompt",
+        json!({
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "say something"}],
+        }),
+    );
+    let message = error["data"]
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(
+        message.contains("empty"),
+        "expected empty-response error, got {error}"
+    );
+
+    let status = client.close_stdin_and_wait();
+    assert!(status.success(), "clean EOF must exit 0, got {status:?}");
+
+    let file = find_session_file(home.path(), &session_id);
+    assert_eq!(
+        saved_session_status(&file),
+        "error",
+        "a failed turn must not be overwritten as completed"
+    );
+    assert_eq!(
+        sessions_json_status(workspace.path(), home.path(), &session_id),
+        "error"
+    );
+}
+
+#[test]
+fn stdin_eof_mid_turn_ends_the_session_cancelled_and_exits_cleanly() {
+    let workspace = TempDir::new().expect("workspace");
+    let home = TempDir::new().expect("home");
+    let base_url = hanging_provider();
+    write_workspace_config(workspace.path(), &base_url);
+    let mut client = AcpClient::spawn(workspace.path(), home.path());
+
+    client.initialize();
+    let session_id = client.new_session(workspace.path());
+
+    let id = client.next_id;
+    client.next_id += 1;
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "this never answers"}],
+        },
+    }));
+    std::thread::sleep(Duration::from_millis(300));
+
+    let status = client.close_stdin_and_wait();
+    assert!(status.success(), "EOF mid-turn must exit 0, got {status:?}");
+
+    let file = find_session_file(home.path(), &session_id);
+    assert_eq!(
+        saved_session_status(&file),
+        "cancelled",
+        "a turn cut short by EOF must not be overwritten as completed"
     );
 }

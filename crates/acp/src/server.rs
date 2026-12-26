@@ -16,6 +16,7 @@ use agent_client_protocol::schema::v1::{
 };
 use agent_client_protocol::{Client, ConnectionTo, Error, Responder};
 use nca_common::config::{NcaConfig, PermissionMode};
+use nca_common::session::SessionStatus;
 use nca_runtime::session_store::SessionStore;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -212,6 +213,7 @@ impl AcpServer {
                 .respond_with_internal_error("another prompt is already running on this session");
         }
         slot.touch();
+        slot.clear_turn_outcome().await;
 
         let prompt = request.prompt;
         // Run the turn in its own Tokio task instead of `cx.spawn` (P0.3):
@@ -238,6 +240,11 @@ impl AcpServer {
                     })
                 }
             };
+            // Recorded before `busy` clears, so the EOF path can tell a
+            // turn that just finished from one it aborted.
+            task_slot
+                .record_turn_outcome(turn_outcome_for(&result))
+                .await;
             task_slot.busy.store(false, Ordering::SeqCst);
             match result {
                 Ok(stop_reason) => {
@@ -572,6 +579,29 @@ impl AcpServer {
         }
     }
 
+    /// Finish every live session now that the stdio connection has ended
+    /// cleanly (stdin EOF). Turns still running are aborted first and end
+    /// cancelled; idle sessions take their latest turn's outcome, or
+    /// `completed` if they never ran one in this process. Sessions already
+    /// holding a terminal status from disk keep it. Without this a clean
+    /// `nca acp` exit left sessions saved as `running`, unlike CLI runs,
+    /// which finish before exiting.
+    pub async fn finish_all_sessions_at_eof(&self) {
+        let slots: Vec<(bool, Arc<SessionSlot>)> = {
+            let sessions = self.sessions.lock().await;
+            sessions
+                .values()
+                .map(|slot| (slot.busy.load(Ordering::SeqCst), Arc::clone(slot)))
+                .collect()
+        };
+        for (_, slot) in &slots {
+            slot.abort_turn_task().await;
+        }
+        for (was_busy, slot) in &slots {
+            slot.finish_at_eof(*was_busy).await;
+        }
+    }
+
     /// Keep the number of live supervisors bounded. Evicted sessions keep their
     /// slot and resume from disk on the next prompt.
     async fn enforce_capacity(&self, keep: &str) {
@@ -641,6 +671,26 @@ impl AcpServer {
     }
 }
 
+/// Map a finished prompt turn onto the status the session should keep if
+/// the connection ends next. A plain error mirrors CLI `nca run`, which
+/// finishes the session as `Error`; a stop reason other than cancellation
+/// means the turn ran its course.
+fn turn_outcome_for(result: &Result<StopReason, TurnError>) -> SessionStatus {
+    match result {
+        Ok(StopReason::Cancelled) => SessionStatus::Cancelled,
+        Ok(_) => SessionStatus::Completed,
+        Err(TurnError {
+            stop_reason: Some(StopReason::Cancelled),
+            ..
+        }) => SessionStatus::Cancelled,
+        Err(TurnError {
+            stop_reason: Some(_),
+            ..
+        }) => SessionStatus::Completed,
+        Err(_) => SessionStatus::Error,
+    }
+}
+
 /// Clears a session's busy flag when its turn task ends for any reason,
 /// including being aborted when the connection closes mid-turn.
 struct BusyGuard(Arc<SessionSlot>);
@@ -696,4 +746,37 @@ fn new_session_id() -> String {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn_error(stop_reason: Option<StopReason>) -> Result<StopReason, TurnError> {
+        Err(TurnError {
+            message: "boom".to_string(),
+            stop_reason,
+        })
+    }
+
+    #[test]
+    fn turn_outcome_maps_stop_reasons_and_errors() {
+        assert_eq!(
+            turn_outcome_for(&Ok(StopReason::EndTurn)),
+            SessionStatus::Completed
+        );
+        assert_eq!(
+            turn_outcome_for(&Ok(StopReason::MaxTokens)),
+            SessionStatus::Completed
+        );
+        assert_eq!(
+            turn_outcome_for(&Ok(StopReason::Cancelled)),
+            SessionStatus::Cancelled
+        );
+        assert_eq!(
+            turn_outcome_for(&turn_error(Some(StopReason::Cancelled))),
+            SessionStatus::Cancelled
+        );
+        assert_eq!(turn_outcome_for(&turn_error(None)), SessionStatus::Error);
+    }
 }

@@ -13,8 +13,11 @@ use agent_client_protocol::schema::v1::{CreateElicitationRequest, SessionConfigO
 use agent_client_protocol::{Client, ConnectionTo};
 use base64::Engine;
 use nca_common::config::{NcaConfig, PermissionMode};
-use nca_common::event::{AgentEvent, EventEnvelope, InteractiveQuestionPayload, QuestionSelection};
+use nca_common::event::{
+    AgentEvent, EndReason, EventEnvelope, InteractiveQuestionPayload, QuestionSelection,
+};
 use nca_common::message::ImageAttachment;
+use nca_common::session::SessionStatus;
 use nca_runtime::supervisor::{
     QuestionPendingMap, Supervisor, SupervisorConfig, spawn_subagent_consumer,
 };
@@ -72,6 +75,39 @@ impl TurnTask {
     }
 }
 
+/// Status to persist when the connection ends, given the latest turn's
+/// outcome, whether a turn was still running at EOF, and the status the
+/// session currently holds. `None` means "keep the current status": only a
+/// session loaded from disk with a terminal status and never prompted in
+/// this process lands there, so its `SessionEnded` is not emitted twice.
+fn desired_eof_status(
+    outcome: Option<SessionStatus>,
+    was_busy: bool,
+    current: SessionStatus,
+) -> Option<SessionStatus> {
+    if let Some(outcome) = outcome {
+        return Some(outcome);
+    }
+    if was_busy {
+        // Aborted before the wrapper could record an outcome.
+        return Some(SessionStatus::Cancelled);
+    }
+    match current {
+        SessionStatus::Running => Some(SessionStatus::Completed),
+        SessionStatus::Completed | SessionStatus::Error | SessionStatus::Cancelled => None,
+    }
+}
+
+fn end_reason_for(status: SessionStatus) -> EndReason {
+    match status {
+        // `Running` never comes out of `desired_eof_status`; completed is
+        // the least wrong reason if it ever did.
+        SessionStatus::Running | SessionStatus::Completed => EndReason::Completed,
+        SessionStatus::Error => EndReason::Error,
+        SessionStatus::Cancelled => EndReason::Cancelled,
+    }
+}
+
 pub struct SessionSlot {
     pub id: String,
     pub cwd: PathBuf,
@@ -94,6 +130,13 @@ pub struct SessionSlot {
     /// Running prompt turn, kept so the connection ending can abort it
     /// instead of leaving it writing to a dead client.
     turn_task: Mutex<Option<TurnTask>>,
+    /// Outcome of the latest finished prompt turn. ACP sessions are
+    /// multi-turn, so this is applied as the persisted status only when
+    /// the connection ends (see `finish_at_eof`), mirroring the CLI's
+    /// per-process `finish(Completed)` / `finish(Error)` choice. Cleared
+    /// when a new turn starts, so a missing outcome at EOF means the turn
+    /// in flight was aborted before it could report one.
+    turn_outcome: Mutex<Option<SessionStatus>>,
     pub(crate) cx: ConnectionTo<Client>,
     elicitation: Arc<AtomicBool>,
     supports_compaction: bool,
@@ -126,6 +169,7 @@ impl SessionSlot {
             question_pending: Mutex::new(None),
             pump: Mutex::new(None),
             turn_task: Mutex::new(None),
+            turn_outcome: Mutex::new(None),
             cx,
             elicitation,
             supports_compaction,
@@ -166,6 +210,18 @@ impl SessionSlot {
         if let Some(task) = task {
             task.abort().await;
         }
+    }
+
+    /// Forget the previous turn's outcome; called when a new prompt starts
+    /// so an outcome left over from an earlier turn is never applied to a
+    /// turn that was aborted before it could report its own.
+    pub(crate) async fn clear_turn_outcome(&self) {
+        *self.turn_outcome.lock().await = None;
+    }
+
+    /// Record how the latest prompt turn ended, for `finish_at_eof`.
+    pub(crate) async fn record_turn_outcome(&self, outcome: SessionStatus) {
+        *self.turn_outcome.lock().await = Some(outcome);
     }
 
     pub async fn config_snapshot(&self) -> (NcaConfig, String, PermissionMode) {
@@ -406,6 +462,81 @@ impl SessionSlot {
         *self.turn_cancel.lock().await = None;
         *self.flush_tx.lock().await = None;
         self.stop_pump().await;
+    }
+
+    /// Persist this session's terminal status now that the connection has
+    /// ended cleanly, so a session the client merely opened (or left idle
+    /// after a turn) does not stay `running` on disk forever. The caller
+    /// aborts any turn first and passes whether one was in flight
+    /// (`was_busy`), so a turn cut short by the disconnect is recorded as
+    /// cancelled rather than completed. A status loaded from disk that is
+    /// already terminal is preserved as-is.
+    pub(crate) async fn finish_at_eof(&self, was_busy: bool) {
+        let outcome = self.turn_outcome.lock().await.clone();
+        let live = {
+            let mut guard = self.supervisor.lock().await;
+            match guard.as_mut() {
+                Some(sup) => {
+                    let current = sup.snapshot().status;
+                    match desired_eof_status(outcome.clone(), was_busy, current.clone()) {
+                        Some(desired) if desired != current => {
+                            sup.finish(end_reason_for(desired)).await;
+                        }
+                        _ => {
+                            if let Err(error) = sup.save().await {
+                                tracing::warn!(
+                                    "failed to save session {} at disconnect: {error}",
+                                    self.id
+                                );
+                            }
+                        }
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if live {
+            // `finish` queues `SessionEnded` on the event channel; drain it
+            // into the log before the pump is stopped.
+            self.flush_pending().await;
+            *self.supervisor.lock().await = None;
+            *self.turn_cancel.lock().await = None;
+            *self.flush_tx.lock().await = None;
+            self.stop_pump().await;
+            return;
+        }
+        self.persist_status_at_eof(outcome, was_busy).await;
+    }
+
+    /// `finish_at_eof` for a slot whose supervisor was evicted: the session
+    /// only exists on disk, so transition its saved status through the
+    /// store (which also updates the session index) instead of resuming it.
+    async fn persist_status_at_eof(&self, outcome: Option<SessionStatus>, was_busy: bool) {
+        let config = self.config.lock().await.clone();
+        let store = nca_runtime::session_store::SessionStore::new(
+            nca_common::config::resolve_sessions_dir(&config, &self.cwd),
+        );
+        let mut state = match store.load(&self.id).await {
+            Ok(state) => state,
+            // Never started (or already deleted): nothing was persisted.
+            Err(nca_runtime::session_store::SessionStoreError::NotFound(_)) => return,
+            Err(error) => {
+                tracing::warn!("failed to load session {} at disconnect: {error}", self.id);
+                return;
+            }
+        };
+        let Some(desired) = desired_eof_status(outcome, was_busy, state.meta.status.clone()) else {
+            return;
+        };
+        if desired == state.meta.status {
+            return;
+        }
+        state.meta.status = desired;
+        state.meta.updated_at = chrono::Utc::now();
+        if let Err(error) = store.save(&state).await {
+            tracing::warn!("failed to save session {} at disconnect: {error}", self.id);
+        }
     }
 
     /// Drop the supervisor without saving. Used by `session/delete`, where the
@@ -1536,5 +1667,48 @@ mod tests {
             ["MiniMax-M3.1-Flash", "MiniMax-M2.5", "MiniMax-M2.7"]
         );
         assert_eq!(initial_catalog(&config, vec!["saved".into()]), ["saved"]);
+    }
+
+    #[test]
+    fn eof_status_uses_the_last_turn_outcome_when_there_is_one() {
+        use nca_common::session::SessionStatus::{Cancelled, Completed, Error, Running};
+        // A recorded outcome wins over whatever status the session held,
+        // including a terminal one loaded from disk (a successful turn on a
+        // resumed session supersedes the outcome it was saved with).
+        assert_eq!(
+            desired_eof_status(Some(Completed), false, Running),
+            Some(Completed)
+        );
+        assert_eq!(
+            desired_eof_status(Some(Completed), false, Error),
+            Some(Completed)
+        );
+        assert_eq!(desired_eof_status(Some(Error), false, Running), Some(Error));
+        assert_eq!(
+            desired_eof_status(Some(Cancelled), false, Running),
+            Some(Cancelled)
+        );
+        // A wrapper that recorded its outcome just before EOF beats the
+        // still-running-turn fallback.
+        assert_eq!(
+            desired_eof_status(Some(Completed), true, Running),
+            Some(Completed)
+        );
+    }
+
+    #[test]
+    fn eof_status_without_a_turn_completes_running_and_preserves_terminal() {
+        use nca_common::session::SessionStatus::{Cancelled, Completed, Error, Running};
+        assert_eq!(desired_eof_status(None, false, Running), Some(Completed));
+        // Loaded terminal sessions that never prompted keep their status.
+        assert_eq!(desired_eof_status(None, false, Completed), None);
+        assert_eq!(desired_eof_status(None, false, Error), None);
+        assert_eq!(desired_eof_status(None, false, Cancelled), None);
+    }
+
+    #[test]
+    fn eof_status_marks_a_turn_aborted_at_eof_cancelled() {
+        use nca_common::session::SessionStatus::{Cancelled, Running};
+        assert_eq!(desired_eof_status(None, true, Running), Some(Cancelled));
     }
 }
