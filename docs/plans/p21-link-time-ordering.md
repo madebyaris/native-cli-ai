@@ -76,6 +76,32 @@ If the script is ever run on a non-Linux host or a cross target it cannot
 profile natively, it fails loudly instead of silently producing an unordered
 binary.
 
+## aarch64 symbol-match failure (v0.72.0) and fix
+
+The v0.72.0 release build failed on `aarch64-unknown-linux-gnu` with
+`recorded_nca=3232 matched=2222 pct=68.75%`, while `x86_64` on the same
+commit passed at 98.63% with the same ~2222 matched symbols. Diagnosis:
+callgrind records recursive calls as separate phantom functions named
+`<symbol>'<depth>` (`foo'2`, `foo'3`, ...). On x86_64 the training run
+produces only a handful of such variants (locally: 31 of 2254 recorded
+names, every one a `'2` variant and every unmatched name). On aarch64,
+valgrind's call-stack tracking produces on the order of a thousand extra
+variants against the same matched base symbols, inflating `recorded_nca`
+and dropping the ratio below the 75% gate even though the profile and
+the binary agree.
+
+Fix in `cg_order.py` (`normalize_name`): strip callgrind/demangler
+decoration suffixes -- recursion `'<depth>`, clone (`.part.N`, ...),
+`@plt`, `$veneer`, legacy `::h<hash>`, and v0 crate disambiguators --
+count distinct normalized recorded names in the gate, and map the whole
+address-alias group when `nm`/`nm -C` counts differ at one address. No
+path components are removed, so a genuinely divergent profile still
+fails the gate; on failure, `cg_order.py` now prints the top unmatched
+recorded names by cost. The 75% gate value is unchanged. Regression
+tests live in `scripts/release/build/test_cg_order.py` and run in the
+`ci-check` job. The summary line also reports `recorded_raw` (names
+before normalization) so phantom-variant inflation is visible in logs.
+
 ## Workflow changes
 
 In `.github/workflows/release.yml`, Linux build jobs only:
