@@ -329,9 +329,6 @@ pub fn spawn_openai_stream_with_meta(
             };
 
             let chunk_len = chunk.len();
-            if std::env::var_os("NCA_PACE_DEBUG").is_some() {
-                eprintln!("PACE chunk_len={chunk_len} waited={waited:?}");
-            }
             buffer.push(&chunk);
 
             while let Some(line) = buffer.next_line() {
@@ -463,9 +460,6 @@ pub fn spawn_openai_stream_with_meta(
                 }
             }
             tx.flush().await;
-            if std::env::var_os("NCA_PACE_DEBUG").is_some() {
-                eprintln!("PACE after_flush waited={waited:?} len={chunk_len}");
-            }
             pacer.pace_if_quick(waited, chunk_len);
         }
 
