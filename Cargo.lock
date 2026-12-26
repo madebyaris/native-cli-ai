@@ -2332,6 +2332,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "crc32fast",
  "ignore",
  "libc",
  "nca-common",

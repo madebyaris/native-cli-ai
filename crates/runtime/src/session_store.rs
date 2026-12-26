@@ -41,7 +41,30 @@ impl SessionStore {
         std::fs::create_dir_all(&self.sessions_dir)
             .map_err(|e| SessionStoreError::Io(e.to_string()))?;
 
-        std::fs::write(&path, json).map_err(|e| SessionStoreError::Io(e.to_string()))?;
+        // Capture index pre-state before creating the events file below, so
+        // the pre-state still matches `recent` as last written.
+        let pre = session_index::capture_pre_state(&self.sessions_dir, &session.meta.id);
+
+        // The event pump creates `<id>.events.jsonl` when it starts, which
+        // is after a new session's first save. Create it up front so that
+        // later creation cannot move the sessions directory stamp out from
+        // under the index update below.
+        let events_path = self
+            .sessions_dir
+            .join(format!("{}.events.jsonl", session.meta.id));
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&events_path);
+
+        // Atomic replace (temp file + rename in the same directory) so a
+        // crash never leaves a truncated session file, then one O(1) index
+        // append. The index update is best-effort: the file just written is
+        // the truth and a stale index only costs a full check next listing.
+
+        let stamp_read_ns = session_index::now_ns();
+        session_index::atomic_write(&path, json.as_bytes()).map_err(SessionStoreError::Io)?;
+        session_index::record_saved(&self.sessions_dir, session, &pre, stamp_read_ns);
         Ok(())
     }
 
@@ -131,6 +154,13 @@ impl SessionStore {
         session_index::load_snapshots(&self.sessions_dir).map_err(SessionStoreError::Io)
     }
 
+    /// Newest snapshots from the recent page, when that page still provably
+    /// matches the session files. `None` means the caller must fall back to
+    /// [`Self::list_snapshots_sync`].
+    pub fn list_snapshots_recent_sync(&self, limit: usize) -> Option<session_index::RecentPage> {
+        session_index::load_recent_page(&self.sessions_dir, limit)
+    }
+
     /// Session with the newest `updated_at`, without loading conversations.
     pub fn latest_session_id_sync(&self) -> Result<Option<String>, SessionStoreError> {
         session_index::latest_session_id(&self.sessions_dir).map_err(SessionStoreError::Io)
@@ -139,6 +169,15 @@ impl SessionStore {
     /// Remove the persisted state and event log for one session. Missing files
     /// are fine: deleting a session that was never saved is a no-op.
     pub async fn delete(&self, session_id: &str) -> Result<(), SessionStoreError> {
+        let dir = self.sessions_dir.clone();
+        let id = session_id.to_string();
+        let pre = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            let id = id.clone();
+            move || session_index::capture_pre_state(&dir, &id)
+        })
+        .await
+        .map_err(|e| SessionStoreError::Io(e.to_string()))?;
         for suffix in [".json", ".events.jsonl"] {
             let path = self.sessions_dir.join(format!("{session_id}{suffix}"));
             match tokio::fs::remove_file(&path).await {
@@ -152,6 +191,11 @@ impl SessionStore {
                 }
             }
         }
+        // Best-effort tombstone so short listings stay on the fast path.
+        let _ = tokio::task::spawn_blocking(move || {
+            session_index::record_deleted(&dir, &id, &pre);
+        })
+        .await;
         Ok(())
     }
 }
@@ -179,5 +223,75 @@ mod not_found_tests {
         let error = store.load("nope-1").await.expect_err("missing session");
         assert!(matches!(error, SessionStoreError::NotFound(ref id) if id == "nope-1"));
         assert!(error.to_string().contains("nca sessions"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use nca_common::session::{SessionMeta, SessionStatus};
+
+    fn state(dir: &Path, id: &str, secs: i64) -> SessionState {
+        let updated = Utc.timestamp_opt(secs, 0).unwrap();
+        SessionState {
+            meta: SessionMeta {
+                id: id.into(),
+                created_at: updated,
+                updated_at: updated,
+                workspace: dir.to_path_buf(),
+                model: "m".into(),
+                status: SessionStatus::Completed,
+                pid: None,
+                socket_path: None,
+                worktree_path: None,
+                branch: None,
+                base_branch: None,
+                parent_session_id: None,
+                child_session_ids: Vec::new(),
+                inherited_summary: None,
+                spawn_reason: None,
+                session_summary: None,
+                title: None,
+                orchestration: None,
+            },
+            messages: vec![nca_common::message::Message::user("hi")],
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            estimated_cost_usd: 0.0,
+            todos: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn save_then_delete_round_trips_through_the_index() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SessionStore::new(dir.path());
+        store
+            .save(&state(dir.path(), "a", 10))
+            .await
+            .expect("save a");
+        store
+            .save(&state(dir.path(), "b", 20))
+            .await
+            .expect("save b");
+        assert_eq!(
+            store.latest_session_id_sync().expect("latest"),
+            Some("b".to_string())
+        );
+        let page = store
+            .list_snapshots_recent_sync(256)
+            .expect("recent page after saves");
+        assert_eq!(page.snapshots.len(), 2);
+        assert_eq!(page.snapshots[0].id, "b");
+
+        store.delete("b").await.expect("delete b");
+        assert_eq!(
+            store.latest_session_id_sync().expect("latest"),
+            Some("a".to_string())
+        );
+        let (snapshots, _) = store.list_snapshots_sync().expect("list");
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].id, "a");
     }
 }

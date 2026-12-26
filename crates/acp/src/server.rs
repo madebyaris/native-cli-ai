@@ -374,10 +374,31 @@ impl AcpServer {
             None => canonicalize(&std::env::current_dir().map_err(|e| e.to_string())?)?,
         };
         let store = self.store(&cwd).await;
-        let (snapshots, _) = tokio::task::spawn_blocking(move || store.list_snapshots_sync())
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+        // The response is capped at 100 rows (below), so the recent page
+        // covers it whenever the page is complete or already holds 100
+        // sessions for this workspace; otherwise fall back to a full check.
+        let blocking_cwd = cwd.clone();
+        let (snapshots, _) = tokio::task::spawn_blocking(move || {
+            use nca_runtime::session_index::RECENT_PAGE_CAP;
+            if let Some(page) = store.list_snapshots_recent_sync(RECENT_PAGE_CAP) {
+                let matches = page
+                    .snapshots
+                    .iter()
+                    .filter(|snapshot| {
+                        snapshot.workspace == blocking_cwd
+                            || canonicalize(&snapshot.workspace)
+                                .is_ok_and(|path| path == blocking_cwd)
+                    })
+                    .count();
+                if matches >= 100 || page.snapshot_count <= RECENT_PAGE_CAP as u64 {
+                    return Ok((page.snapshots, page.unreadable));
+                }
+            }
+            store.list_snapshots_sync()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
         // Newest first already. Resolving a path costs several system calls, so only do it for
         // sessions saved under another spelling of this workspace.
         let matching: Vec<_> = snapshots
