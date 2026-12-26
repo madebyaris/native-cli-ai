@@ -110,9 +110,16 @@ pub async fn run(config: NcaConfig, options: AcpOptions) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     let connected = builder.connect_to(Stdio::new()).await;
 
-    // The client is gone either way; stop any turn it left running.
-    server.abort_all_turn_tasks().await;
-    connected.map_err(|error| anyhow::anyhow!("ACP connection failed: {error}"))?;
+    match connected {
+        // Clean EOF: the client finished and hung up. Stop any turn it left
+        // running, then persist each session's terminal status so sessions
+        // do not stay `running` on disk after a clean exit.
+        Ok(()) => server.finish_all_sessions_at_eof().await,
+        Err(error) => {
+            server.abort_all_turn_tasks().await;
+            return Err(anyhow::anyhow!("ACP connection failed: {error}"));
+        }
+    }
 
     Ok(())
 }
