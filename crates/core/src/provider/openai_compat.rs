@@ -6,7 +6,7 @@ use nca_common::tool::{ToolCall, ToolDefinition};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use super::sse::{ChunkSender, LineBuffer, PacedRead, READ_PACE, ReadPacer};
+use super::sse::{ChunkSender, LineBuffer, PacedRead, ReadPacer};
 use super::{ChatOptions, ProviderError, StreamChunk};
 
 pub fn openai_request_body(
@@ -328,6 +328,7 @@ pub fn spawn_openai_stream_with_meta(
                 }
             };
 
+            let chunk_len = chunk.len();
             buffer.push(&chunk);
 
             while let Some(line) = buffer.next_line() {
@@ -459,7 +460,7 @@ pub fn spawn_openai_stream_with_meta(
                 }
             }
             tx.flush().await;
-            pacer.pace_if_quick(waited < READ_PACE);
+            pacer.pace_if_quick(waited, chunk_len);
         }
 
         if reasoning_tokens > 0 || api_cost_usd.is_some() || !dropped_params.is_empty() {

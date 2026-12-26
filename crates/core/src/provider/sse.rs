@@ -14,6 +14,12 @@ const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// the agent loop and the connection for a few bytes.
 pub(super) const READ_PACE: std::time::Duration = std::time::Duration::from_millis(16);
 
+/// A socket read at least this large means the peer is blasting bulk that
+/// is already in flight, not dripping: pacing the next reads would stretch
+/// a burst reply by one pace step per read. Pacing resumes after the first
+/// small read, which is where trickle coalescing matters.
+pub(super) const FULL_READ: usize = 4096;
+
 /// One paced read from a provider byte stream.
 pub(super) enum PacedRead<I> {
     /// A chunk and how long the read waited for it. A wait under
@@ -36,12 +42,12 @@ pub(super) enum PacedRead<I> {
 /// only until the window ends, so no trailing chunk is lost; any further
 /// bytes stay in the socket buffer until the next read.
 ///
-/// One exception: bytes that are *already* buffered when a paced read starts
-/// (a burst that landed all at once) are drained immediately. Reading them
-/// costs no wake-up — we are already awake — and holding them would stretch
-/// a burst reply by one pace step per socket read for no saving. Pacing
-/// only holds reads while the socket is empty, which is exactly the
-/// trickle case it exists for.
+/// One exception: a full socket buffer (see [`FULL_READ`]) marks a burst
+/// already in flight, so the reads after it are not paced — holding each
+/// one would stretch a burst reply by a pace step per socket read. A
+/// single buffered chunk after a hold does not trigger this: paced reads
+/// still coalesce a drip, because only reads that arrive already huge
+/// skip pacing, and the first small read after a burst re-arms it.
 pub(super) struct ReadPacer<S> {
     stream: S,
     pace_until: Option<tokio::time::Instant>,
@@ -59,10 +65,11 @@ where
     }
 
     /// Hold the next read until one pace window after the last flush, when
-    /// the previous chunk arrived quickly. Slow arrivals pace nothing: the
-    /// next read simply waits for the model.
-    pub(super) fn pace_if_quick(&mut self, arrived_quickly: bool) {
-        if arrived_quickly {
+    /// the previous chunk arrived quickly and was small. Slow arrivals and
+    /// full-buffer (burst) reads pace nothing: the next read simply waits
+    /// for the model.
+    pub(super) fn pace_if_quick(&mut self, waited: std::time::Duration, chunk_len: usize) {
+        if waited < READ_PACE && chunk_len < FULL_READ {
             self.pace_until = Some(tokio::time::Instant::now() + READ_PACE);
         }
     }
@@ -71,22 +78,6 @@ where
         match self.pace_until.take() {
             None => self.read_now(tx).await,
             Some(until) => {
-                // Bulk already buffered (burst): drain it now instead of
-                // holding each socket read for a full pace step. The yields
-                // let the connection driver task run first — on a
-                // current-thread runtime it may not have read the socket
-                // into the body buffer yet when this poll happens. A drain
-                // hit reports a full pace step waited, so the caller does
-                // not pace the next read either: bulk keeps draining.
-                for _ in 0..16 {
-                    match self.poll_stream_now() {
-                        std::task::Poll::Ready(Some(item)) => {
-                            return PacedRead::Item(item, READ_PACE);
-                        }
-                        std::task::Poll::Ready(None) => return PacedRead::End,
-                        std::task::Poll::Pending => tokio::task::yield_now().await,
-                    }
-                }
                 tokio::select! {
                     _ = tokio::time::sleep_until(until) => self.read_now(tx).await,
                     item = self.stream.next() => match item {
@@ -105,15 +96,6 @@ where
                 }
             }
         }
-    }
-
-    /// Poll the stream once without waiting. `Ready(None)` is end of stream;
-    /// `Pending` means the socket is empty (any waker registered here is a
-    /// no-op and is replaced by the real poll that follows).
-    fn poll_stream_now(&mut self) -> std::task::Poll<Option<Result<T, E>>> {
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        std::pin::Pin::new(&mut self.stream).poll_next(&mut cx)
     }
 
     async fn read_now(&mut self, tx: &ChunkSender) -> PacedRead<Result<T, E>> {
@@ -315,7 +297,7 @@ mod tests {
             panic!("first read");
         };
         assert_eq!(first, 1);
-        pacer.pace_if_quick(waited < READ_PACE);
+        pacer.pace_if_quick(waited, 0);
 
         // Chunk 2 arrives inside the window, but pacing holds it to the
         // next 16 ms step so the socket buffer coalesces the trickle.
@@ -337,7 +319,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn pacer_drains_already_buffered_bulk_without_pacing() {
+    async fn pacer_does_not_pace_after_a_full_buffer_read() {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let sender = ChunkSender::new(tx);
         // A burst: every chunk is buffered before the first read finishes.
@@ -351,10 +333,9 @@ mod tests {
             panic!("first read");
         };
         assert_eq!(first, 1);
-        pacer.pace_if_quick(waited < READ_PACE);
-
-        // Already-buffered bytes drain at once — holding each socket read
-        // for a pace step would stretch a burst reply by seconds.
+        // A full socket buffer marks bulk in flight: the next read is not
+        // paced, or a burst would stretch by a pace step per socket read.
+        pacer.pace_if_quick(waited, FULL_READ);
         let before = tokio::time::Instant::now();
         let PacedRead::Item(Ok(second), waited) = pacer.next_paced(&sender).await else {
             panic!("second read");
@@ -362,20 +343,22 @@ mod tests {
         assert_eq!(second, 2);
         assert!(
             before.elapsed() < READ_PACE,
-            "buffered burst was held by pacing: {:?}",
+            "burst after a full read was held by pacing: {:?}",
             before.elapsed()
         );
-        // A drain hit reports a full pace step waited, so the caller does
-        // not pace the next read either.
-        assert!(
-            waited >= READ_PACE,
-            "drain hit must not re-pace: {waited:?}"
-        );
-        pacer.pace_if_quick(waited < READ_PACE);
+
+        // The first small read re-arms pacing for the trickle that follows.
+        pacer.pace_if_quick(waited, 1);
+        let before = tokio::time::Instant::now();
         let PacedRead::Item(Ok(third), _) = pacer.next_paced(&sender).await else {
             panic!("third read");
         };
         assert_eq!(third, 3);
+        assert!(
+            before.elapsed() >= READ_PACE,
+            "small read after the burst was not paced: {:?}",
+            before.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -396,7 +379,7 @@ mod tests {
         assert!(waited >= READ_PACE, "waited {waited:?}");
         // A chunk slower than the cadence needs no pacing: it is delivered at
         // once and the next read is not held back either.
-        pacer.pace_if_quick(waited < READ_PACE);
+        pacer.pace_if_quick(waited, 0);
         let before = tokio::time::Instant::now();
         let PacedRead::Item(Ok(second), _) = pacer.next_paced(&sender).await else {
             panic!("follow-up read");
@@ -419,7 +402,7 @@ mod tests {
         let PacedRead::Item(Ok(_), waited) = pacer.next_paced(&sender).await else {
             panic!("first read");
         };
-        pacer.pace_if_quick(waited < READ_PACE);
+        pacer.pace_if_quick(waited, 0);
         let before = tokio::time::Instant::now();
         assert!(matches!(pacer.next_paced(&sender).await, PacedRead::End));
         assert!(
@@ -436,7 +419,7 @@ mod tests {
         let PacedRead::Item(Ok(_), waited) = pacer.next_paced(&sender).await else {
             panic!("first read");
         };
-        pacer.pace_if_quick(waited < READ_PACE);
+        pacer.pace_if_quick(waited, 0);
         let before = tokio::time::Instant::now();
         let PacedRead::Item(Err(error), _) = pacer.next_paced(&sender).await else {
             panic!("error read");
@@ -457,7 +440,7 @@ mod tests {
         let PacedRead::Item(Ok(_), waited) = pacer.next_paced(&sender).await else {
             panic!("first read");
         };
-        pacer.pace_if_quick(waited < READ_PACE);
+        pacer.pace_if_quick(waited, 0);
         drop(rx);
         let before = tokio::time::Instant::now();
         assert!(matches!(pacer.next_paced(&sender).await, PacedRead::Closed));

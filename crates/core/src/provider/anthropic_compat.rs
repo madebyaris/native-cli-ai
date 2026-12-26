@@ -6,7 +6,7 @@ use nca_common::tool::ToolDefinition;
 use serde_json::{Value, json};
 
 use super::openai_compat::{error_chain, tool_call_chunk};
-use super::sse::{ChunkSender, LineBuffer, PacedRead, READ_PACE, ReadPacer};
+use super::sse::{ChunkSender, LineBuffer, PacedRead, ReadPacer};
 use super::{ChatOptions, ProviderError, StreamChunk};
 
 pub fn anthropic_request_body(
@@ -293,6 +293,7 @@ pub fn spawn_anthropic_stream_with_meta(
                 }
             };
 
+            let chunk_len = chunk.len();
             buffer.push(&chunk);
 
             while let Some(line) = buffer.next_line() {
@@ -439,7 +440,7 @@ pub fn spawn_anthropic_stream_with_meta(
                 }
             }
             tx.flush().await;
-            pacer.pace_if_quick(waited < READ_PACE);
+            pacer.pace_if_quick(waited, chunk_len);
         }
 
         flush_anthropic_tool_call(&mut tx, &mut tool_id, &mut tool_name, &mut tool_input).await;
