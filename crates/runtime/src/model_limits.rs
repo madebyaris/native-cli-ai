@@ -30,7 +30,7 @@ pub const MODEL_CONTEXT_LIMITS: &[ModelContextLimits] = &[
         context_window: 1_000_000,
         max_output_tokens: 131_072,
     },
-    // GPT-6 Luna — default OpenAI and OpenRouter model: 1.05M context, 128K output
+    // GPT-6 Luna — default OpenAI, OpenRouter and TrustedRouter model: 1.05M context, 128K output
     ModelContextLimits {
         pattern: "gpt-6-luna",
         context_window: 1_050_000,

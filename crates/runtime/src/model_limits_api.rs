@@ -1,5 +1,6 @@
 //! Optional provider HTTP lookups for context window sizes.
 //!
+//! - [TrustedRouter](https://api.trustedrouter.com/v1/models): public `GET .../models`, same shape
 //! - [OpenRouter](https://openrouter.ai/docs/api-reference/models/get-models): public `GET .../models`
 //!   with `context_length` per model.
 //! - Anthropic: `GET /v1/models` (requires API key); entries may include `max_input_tokens`.
@@ -200,6 +201,10 @@ async fn query_provider_limits(config: &NcaConfig, model: &str) -> Option<usize>
             let key = config.provider.openrouter.resolve_api_key();
             fetch_openrouter_context(&client, &url, model, key.as_deref()).await
         }
+        ProviderKind::TrustedRouter => {
+            let url = trustedrouter_models_url(config);
+            fetch_openrouter_context(&client, &url, model, None).await
+        }
         ProviderKind::Anthropic => {
             let Some(key) = config.provider.anthropic.resolve_api_key() else {
                 tracing::debug!("context API: anthropic selected but no API key");
@@ -256,6 +261,7 @@ async fn query_provider_limits(config: &NcaConfig, model: &str) -> Option<usize>
 fn limits_cache_key(config: &NcaConfig, model: &str) -> String {
     let endpoint = match config.provider.default {
         ProviderKind::OpenRouter => config.provider.openrouter.base_url.clone(),
+        ProviderKind::TrustedRouter => config.provider.trustedrouter.base_url.clone(),
         ProviderKind::Anthropic => config.provider.anthropic.base_url.clone(),
         ProviderKind::OpenAi => config.provider.openai.base_url.clone(),
         ProviderKind::Alibaba => config.provider.alibaba.base_url.clone(),
@@ -832,7 +838,14 @@ async fn fetch_provider_model_ids_live(config: &NcaConfig) -> Vec<String> {
         Err(_) => return Vec::new(),
     };
     match config.provider.default {
-        ProviderKind::OpenRouter => fetch_openrouter_model_ids(&client, config).await,
+        ProviderKind::OpenRouter => {
+            let base = config.provider.openrouter.base_url.trim_end_matches('/');
+            let key = config.provider.openrouter.resolve_api_key();
+            fetch_openrouter_model_ids(&client, format!("{base}/v1/models"), key).await
+        }
+        ProviderKind::TrustedRouter => {
+            fetch_openrouter_model_ids(&client, trustedrouter_models_url(config), None).await
+        }
         ProviderKind::Anthropic => fetch_anthropic_model_ids(&client, config).await,
         ProviderKind::OpenAi => fetch_openai_model_ids(&client, config).await,
         ProviderKind::Custom => fetch_custom_model_ids(&client, config).await,
@@ -978,10 +991,18 @@ async fn fetch_alibaba_model_ids(client: &LookupClient, config: &NcaConfig) -> V
     if models.is_empty() { fallback } else { models }
 }
 
-async fn fetch_openrouter_model_ids(client: &LookupClient, config: &NcaConfig) -> Vec<String> {
-    let base = config.provider.openrouter.base_url.trim_end_matches('/');
-    let url = format!("{base}/v1/models");
-    let key = config.provider.openrouter.resolve_api_key();
+/// TrustedRouter's list has OpenRouter's shape and is public, so it is read without the key.
+/// `view=compact` keeps the ids and context lengths at about a third of the size.
+fn trustedrouter_models_url(config: &NcaConfig) -> String {
+    let base = config.provider.trustedrouter.base_url.trim_end_matches('/');
+    format!("{base}/v1/models?view=compact&output_modalities=text")
+}
+
+async fn fetch_openrouter_model_ids(
+    client: &LookupClient,
+    url: String,
+    key: Option<String>,
+) -> Vec<String> {
     let ttl = catalog_cache_ttl();
 
     // Check cache first
@@ -1349,6 +1370,45 @@ mod disk_cache_tests {
         assert!(fast.is_some());
         let _ = release_tx.send(());
         assert!(slow.await.expect("join").is_some());
+    }
+
+    #[tokio::test]
+    async fn trustedrouter_models_are_read_without_the_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let request = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buffer = vec![0u8; 4096];
+            let read = socket.read(&mut buffer).await.expect("read");
+            let body = r#"{"data":[{"id":"z/two"},{"id":"a/one","context_length":64000}]}"#;
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            String::from_utf8_lossy(&buffer[..read]).to_lowercase()
+        });
+        let mut config = NcaConfig::default();
+        config.provider.default = ProviderKind::TrustedRouter;
+        config.provider.trustedrouter.base_url = base;
+        config.provider.trustedrouter.api_key = Some("secret-key".into());
+
+        assert_eq!(
+            fetch_provider_model_ids_live(&config).await,
+            ["a/one", "z/two"]
+        );
+        // The server is gone after one answer, so the window comes from the same list.
+        assert_eq!(query_provider_limits(&config, "a/one").await, Some(64_000));
+        let request = request.await.expect("request");
+        assert!(request.starts_with("get /v1/models?view=compact&output_modalities=text "));
+        assert!(!request.contains("secret-key"));
     }
 
     #[test]

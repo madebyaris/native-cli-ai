@@ -45,7 +45,7 @@ pub fn model_accepts_native_images(kind: ProviderKind, model: &str) -> bool {
                 || m.contains("vision")
         }
         ProviderKind::Alibaba => m.contains("vl") || m.contains("vision"),
-        ProviderKind::CommandCode => {
+        ProviderKind::CommandCode | ProviderKind::TrustedRouter => {
             m.contains("claude-3")
                 || m.contains("claude-4")
                 || m.contains("claude-5")

@@ -17,7 +17,7 @@ Settings merge in order: **defaults → global → workspace → environment var
 
 ```toml
 [provider]
-default = "minimax"   # "minimax" | "openrouter" | "anthropic" | "openai" | "alibaba" | "commandcode" | "custom"
+default = "minimax"   # "minimax" | "openrouter" | "trustedrouter" | "anthropic" | "openai" | "alibaba" | "commandcode" | "custom"
 # Shorthand aliases are also supported:
 # name = "commandcode"
 # model = "google/gemini-3.8-flash"
@@ -56,6 +56,12 @@ model = "openai/gpt-6-luna"
 temperature = 0.7
 site_url = ""       # Optional referrer URL
 app_name = ""       # Optional app name header
+
+[provider.trustedrouter]
+api_key_env = "TRUSTEDROUTER_API_KEY"
+base_url = "https://api.trustedrouter.com"
+model = "openai/gpt-6-luna"
+temperature = 0.7
 ```
 
 ### `[model]` — Model Settings
@@ -79,6 +85,7 @@ thinking_budget = 5120
 # gpt4o      → gpt-4o
 # claude     → claude-sonnet-5-5
 # openrouter → openai/gpt-6-luna
+# trustedrouter → openai/gpt-6-luna
 
 # Add your own:
 fast = "gpt-6-luna"
@@ -308,7 +315,7 @@ Environment variables override config file values.
 
 | Variable | Description |
 |----------|-------------|
-| `NCA_DEFAULT_PROVIDER` | Override default provider (`minimax`, `openrouter`, `anthropic`, `openai`) |
+| `NCA_DEFAULT_PROVIDER` | Override default provider (`minimax`, `openrouter`, `trustedrouter`, `anthropic`, `openai`) |
 | `NCA_MODEL` | Override the active model |
 | `MINIMAX_API_KEY` | MiniMax API key |
 | `MINIMAX_BASE_URL` | MiniMax API base URL |
@@ -324,6 +331,9 @@ Environment variables override config file values.
 | `OPENROUTER_MODEL` | OpenRouter model name |
 | `OPENROUTER_SITE_URL` | OpenRouter site URL header |
 | `OPENROUTER_APP_NAME` | OpenRouter app name header |
+| `TRUSTEDROUTER_API_KEY` | TrustedRouter API key |
+| `TRUSTEDROUTER_BASE_URL` | TrustedRouter base URL |
+| `TRUSTEDROUTER_MODEL` | TrustedRouter model name |
 
 ### Runtime Behavior
 

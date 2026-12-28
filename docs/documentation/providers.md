@@ -1,6 +1,6 @@
 # Providers
 
-nca supports seven LLM provider backends. You can switch between them at any time via config, environment variables, or the interactive `/connect` and `/provider` commands.
+nca supports eight LLM provider backends. You can switch between them at any time via config, environment variables, or the interactive `/connect` and `/provider` commands.
 
 ## Supported Providers
 
@@ -10,6 +10,7 @@ nca supports seven LLM provider backends. You can switch between them at any tim
 | **Anthropic** | `claude-sonnet-5-5` | Native Anthropic | Direct Anthropic API for Claude models. |
 | **OpenAI** | `gpt-6-luna` | OpenAI Chat | Standard OpenAI chat completions API. |
 | **OpenRouter** | `openai/gpt-6-luna` | OpenAI-compatible | Aggregator providing access to 100+ models from multiple providers. |
+| **TrustedRouter** | `openai/gpt-6-luna` | OpenAI-compatible | Many vendors' models through attested, encrypted gateways. |
 | **Alibaba** | `qwen2.5-coder-32b-instruct` | OpenAI-compatible | Alibaba Cloud DashScope API for Qwen series models. |
 | **CommandCode** | `google/gemini-3.8-flash` | OpenAI + Anthropic (`/messages`) | Built-in `commandcode.ai` router with env-only `COMMAND_CODE_API_KEY`, automatic Claude `/messages` routing, reasoning defaults, and plan-blocked caching. |
 | **Custom** | `custom-model` | OpenAI-compatible or Anthropic-compatible | Bring your own endpoint and choose the wire protocol. |
@@ -129,6 +130,29 @@ anthropic/claude-3-7-sonnet
 google/gemini-2.0-flash
 meta-llama/llama-3.1-70b-instruct
 ```
+
+## TrustedRouter
+
+[TrustedRouter](https://trustedrouter.com?utm_source=native-cli-ai) serves models from many vendors through attested, encrypted gateways, with one API key.
+
+### Setup
+
+```bash
+export TRUSTEDROUTER_API_KEY="your-trustedrouter-key"
+```
+
+```toml
+[provider]
+default = "trustedrouter"
+
+[provider.trustedrouter]
+api_key_env = "TRUSTEDROUTER_API_KEY"
+base_url = "https://api.trustedrouter.com"
+model = "openai/gpt-6-luna"
+temperature = 0.7
+```
+
+Model names are `vendor/model`, for example `anthropic/claude-sonnet-5.5` or `google/gemini-3.8-flash`. `nca models` and the model picker read the [live list](https://api.trustedrouter.com/v1/models), which is public, so nca sends no key for it. Requests carry an `X-Title: Native CLI AI` header, which tells TrustedRouter the app they came from.
 
 ## Alibaba Cloud (DashScope)
 
@@ -307,6 +331,7 @@ nca ships with built-in model aliases for quick switching:
 | `gpt4o` | `gpt-4o` |
 | `claude` | `claude-sonnet-5-5` |
 | `openrouter` | `openai/gpt-6-luna` |
+| `trustedrouter` | `openai/gpt-6-luna` |
 
 Add custom aliases in config:
 
@@ -342,6 +367,7 @@ The default environment variable names are:
 | Anthropic | `ANTHROPIC_API_KEY` |
 | OpenAI | `OPENAI_API_KEY` |
 | OpenRouter | `OPENROUTER_API_KEY` |
+| TrustedRouter | `TRUSTEDROUTER_API_KEY` |
 | Alibaba | `DASHSCOPE_API_KEY` (or `ALIBABA_API_KEY`) |
 | CommandCode | `COMMAND_CODE_API_KEY` (env-only; never written to config) |
 | Custom | `CUSTOM_PROVIDER_API_KEY` |

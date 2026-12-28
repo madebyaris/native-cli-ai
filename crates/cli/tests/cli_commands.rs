@@ -80,6 +80,9 @@ fn nca_cmd(workspace: &Path, home: &Path) -> Command {
         "OPENROUTER_API_KEY",
         "OPENROUTER_BASE_URL",
         "OPENROUTER_MODEL",
+        "TRUSTEDROUTER_API_KEY",
+        "TRUSTEDROUTER_BASE_URL",
+        "TRUSTEDROUTER_MODEL",
         "CUSTOM_PROVIDER_API_KEY",
         "CUSTOM_PROVIDER_BASE_URL",
         "CUSTOM_PROVIDER_MODEL",
@@ -384,13 +387,18 @@ model = "openai/gpt-4o-mini"
     let provider_models = payload["provider_models"]
         .as_array()
         .expect("provider_models array");
-    assert_eq!(provider_models.len(), 7);
+    assert_eq!(provider_models.len(), 8);
     assert!(provider_models.iter().any(|entry| {
         entry["provider"] == "OpenAI" && entry["model"] == "gpt-4o" && entry["selected"] == true
     }));
     assert!(provider_models.iter().any(|entry| {
         entry["provider"] == "CommandCode"
             && entry["model"] == "google/gemini-3.8-flash"
+            && entry["selected"] == false
+    }));
+    assert!(provider_models.iter().any(|entry| {
+        entry["provider"] == "TrustedRouter"
+            && entry["model"] == "openai/gpt-6-luna"
             && entry["selected"] == false
     }));
     assert!(provider_models.iter().any(|entry| {
@@ -436,7 +444,7 @@ model = "claude-3-7-sonnet-latest"
     assert_eq!(payload["provider"], "Anthropic");
     assert_eq!(payload["default_model"], "claude-3-7-sonnet-latest");
     let providers = payload["providers"].as_array().expect("providers array");
-    assert_eq!(providers.len(), 7);
+    assert_eq!(providers.len(), 8);
     assert!(providers.iter().any(|entry| {
         entry["provider"] == "CommandCode"
             && entry["selected"] == false

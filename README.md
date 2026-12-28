@@ -28,7 +28,7 @@
 - **Three ways to run:** interactive TUI, line REPL, and one-shot or background sessions
 - **Sessions you can pick up later:** saved as JSON plus event logs, with resume, parent/child lineage, and git-worktree isolation for child agents
 - **Context that fits the model window:** older turns are compacted while tool calls stay whole
-- **Many providers:** MiniMax (default), Command Code, OpenAI, Anthropic, OpenRouter, Alibaba DashScope, and custom endpoints
+- **Many providers:** MiniMax (default), Command Code, OpenAI, Anthropic, OpenRouter, TrustedRouter, Alibaba DashScope, and custom endpoints
 - **Built-in tools and MCP:** files, search, shell, web, questions, and MCP servers over stdio or HTTP
 - **Skills:** discovered from `AGENTS.md`, project folders, and user folders
 - **Desktop clients:** T3 Code, Zed, Termul, and any ACP v1 client — runs on a single-threaded runtime, with the `nca-acp` crate kept free of TUI dependencies
@@ -277,7 +277,7 @@ In the TUI, attach images to the **next** message with `Ctrl+V`, `/image paste`,
 
 ## Providers
 
-MiniMax is the default. nca also supports Command Code, OpenAI, Anthropic, OpenRouter, Alibaba DashScope, and custom endpoints. Set the key for the provider you use:
+MiniMax is the default. nca also supports Command Code, OpenAI, Anthropic, OpenRouter, TrustedRouter, Alibaba DashScope, and custom endpoints. Set the key for the provider you use:
 
 | Provider | Environment variable |
 |---|---|
@@ -286,6 +286,7 @@ MiniMax is the default. nca also supports Command Code, OpenAI, Anthropic, OpenR
 | OpenAI | `OPENAI_API_KEY` |
 | Anthropic | `ANTHROPIC_API_KEY` |
 | OpenRouter | `OPENROUTER_API_KEY` |
+| [TrustedRouter](https://trustedrouter.com?utm_source=native-cli-ai) | `TRUSTEDROUTER_API_KEY` |
 | Alibaba DashScope | `DASHSCOPE_API_KEY` or `ALIBABA_API_KEY` |
 | Custom OpenAI- or Anthropic-compatible endpoint | `CUSTOM_PROVIDER_API_KEY` |
 
