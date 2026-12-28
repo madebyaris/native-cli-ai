@@ -14,6 +14,7 @@ pub mod plan_cache;
 mod sse;
 #[cfg(test)]
 pub mod test_support;
+pub mod trustedrouter;
 pub mod validate;
 
 use std::collections::BTreeMap;

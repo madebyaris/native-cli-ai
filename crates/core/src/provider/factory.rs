@@ -7,6 +7,7 @@ use super::custom::CustomProvider;
 use super::minimax::MiniMaxProvider;
 use super::openai::OpenAiProvider;
 use super::openrouter::OpenRouterProvider;
+use super::trustedrouter::TrustedRouterProvider;
 use super::{Provider, ProviderError};
 
 /// Build the configured provider for the current workspace.
@@ -14,6 +15,7 @@ pub fn build_provider(config: &NcaConfig) -> Result<Box<dyn Provider>, ProviderE
     match config.provider.default {
         ProviderKind::MiniMax => Ok(Box::new(MiniMaxProvider::from_config(config)?)),
         ProviderKind::OpenRouter => Ok(Box::new(OpenRouterProvider::from_config(config)?)),
+        ProviderKind::TrustedRouter => Ok(Box::new(TrustedRouterProvider::from_config(config)?)),
         ProviderKind::Anthropic => Ok(Box::new(AnthropicProvider::from_config(config)?)),
         ProviderKind::OpenAi => Ok(Box::new(OpenAiProvider::from_config(config)?)),
         ProviderKind::Alibaba => Ok(Box::new(AlibabaProvider::from_config(config)?)),
@@ -43,6 +45,9 @@ mod tests {
                 }
                 ProviderKind::OpenRouter => {
                     config.provider.openrouter.api_key = Some("openrouter-key".into());
+                }
+                ProviderKind::TrustedRouter => {
+                    config.provider.trustedrouter.api_key = Some("trustedrouter-key".into());
                 }
                 ProviderKind::Custom => {
                     config.provider.custom.api_key = Some("custom-key".into());

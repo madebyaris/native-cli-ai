@@ -1384,7 +1384,7 @@ impl Repl {
                     );
                 } else {
                     out.println("Connect an LLM provider (non-TUI):");
-                    out.println("  /provider <minimax|openai|anthropic|openrouter|custom>");
+                    out.println("  /provider <minimax|openai|anthropic|openrouter|trustedrouter|custom>");
                     out.println("  /custom <openai|anthropic> <base-url> [api-key] [model]");
                     out.println("  /apikey <provider> <secret>   — save API key to .nca/config.local.toml");
                     out.println("  /model <name>                 — set model after switching provider");
@@ -1438,7 +1438,7 @@ impl Repl {
                             self.runtime.config().provider.default.display_name(),
                             self.runtime.model()
                         ));
-                        out.println("usage: /provider <minimax|openai|anthropic|openrouter|custom>");
+                        out.println("usage: /provider <minimax|openai|anthropic|openrouter|trustedrouter|custom>");
                         out.println("       /provider add-custom   (TUI: BYO endpoint wizard)");
                     }
                 } else if rest.eq_ignore_ascii_case("add-custom")
@@ -1458,7 +1458,7 @@ impl Repl {
                 {
                     self.apply_provider_in_session(p, out).await?;
                 } else {
-                    out.eprintln("unknown provider; try: minimax, openai, anthropic, openrouter, custom, add-custom");
+                    out.eprintln("unknown provider; try: minimax, openai, anthropic, openrouter, trustedrouter, custom, add-custom");
                 }
             }
             "/custom" => {
@@ -1547,7 +1547,7 @@ impl Repl {
                             self.save_provider_api_key(p, key, out).await?;
                         }
                     } else {
-                        out.eprintln("unknown provider; try: minimax, openai, anthropic, openrouter, custom");
+                        out.eprintln("unknown provider; try: minimax, openai, anthropic, openrouter, trustedrouter, custom");
                     }
                 } else if let ReplOutput::Tui(st) = out {
                     if let Ok(mut g) = st.lock() {

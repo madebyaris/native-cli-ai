@@ -5,7 +5,7 @@
 - **Rust toolchain** — install via [rustup](https://rustup.rs/) (edition 2024, stable channel)
 - **Git** — required for session worktrees and version control integration
 - **ripgrep (`rg`)** — used by the `search_code` tool for fast code search
-- **An LLM API key** — MiniMax (default), Anthropic, OpenAI, OpenRouter, or any compatible endpoint
+- **An LLM API key** — MiniMax (default), Anthropic, OpenAI, OpenRouter, TrustedRouter, or any compatible endpoint
 
 ## Installation
 
@@ -56,6 +56,7 @@ export MINIMAX_API_KEY="your-key-here"
 export ANTHROPIC_API_KEY="your-key-here"
 export OPENAI_API_KEY="your-key-here"
 export OPENROUTER_API_KEY="your-key-here"
+export TRUSTEDROUTER_API_KEY="your-key-here"
 ```
 
 To persist the key, add it to your shell profile (`~/.zshrc`, `~/.bashrc`) or store it in the config file:

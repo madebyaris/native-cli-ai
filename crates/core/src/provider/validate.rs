@@ -21,6 +21,7 @@ const VALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Validate an API key by making a lightweight request to the provider.
 ///
 /// - OpenAI / OpenRouter: `GET /v1/models`
+/// - TrustedRouter: `GET /v1/key`, because its model list is public and accepts any key
 /// - Anthropic / MiniMax: `POST /v1/messages` with minimal body
 pub async fn validate_api_key(
     provider: ProviderKind,
@@ -36,6 +37,15 @@ pub async fn validate_api_key(
     let result = match provider {
         ProviderKind::OpenAi | ProviderKind::OpenRouter => {
             let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+            client
+                .get(&url)
+                .timeout(VALIDATION_TIMEOUT)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .send_trusted()
+                .await
+        }
+        ProviderKind::TrustedRouter => {
+            let url = format!("{}/v1/key", base_url.trim_end_matches('/'));
             client
                 .get(&url)
                 .timeout(VALIDATION_TIMEOUT)
@@ -141,6 +151,26 @@ pub async fn validate_api_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::test_support::{MockHttpResponse, spawn_sequence_server};
+
+    #[tokio::test]
+    async fn trustedrouter_keys_are_checked_against_the_key_endpoint() {
+        let (base_url, requests) = spawn_sequence_server(vec![
+            MockHttpResponse::json(200, "{}"),
+            MockHttpResponse::json(401, "{}"),
+        ]);
+        let check = |key| validate_api_key(ProviderKind::TrustedRouter, key, &base_url, None);
+
+        assert_eq!(check("good-key").await, ValidationResult::Valid);
+        assert!(matches!(
+            check("bad-key").await,
+            ValidationResult::InvalidKey(_)
+        ));
+
+        let requests = requests.lock().expect("requests");
+        assert_eq!(requests[0].url, "/v1/key");
+        assert_eq!(requests[0].header("authorization"), Some("Bearer good-key"));
+    }
 
     #[test]
     fn validation_result_variants_exist() {

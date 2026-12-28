@@ -53,7 +53,7 @@ struct Cli {
     #[arg(long)]
     run: bool,
 
-    /// Override the active provider (e.g. minimax, commandcode, openai, anthropic, openrouter, alibaba, custom)
+    /// Override the active provider (e.g. minimax, commandcode, openai, anthropic, openrouter, trustedrouter, alibaba, custom)
     #[arg(long)]
     provider: Option<String>,
 
@@ -112,7 +112,7 @@ struct RunCommandArgs {
     /// OpenAI-style JSON payload file (`messages` array or object) for raw mode
     #[arg(short = 'p', long = "payload")]
     payload: Option<PathBuf>,
-    /// Override active provider (e.g. commandcode, openai, anthropic, openrouter)
+    /// Override active provider (e.g. commandcode, openai, anthropic, openrouter, trustedrouter)
     #[arg(long)]
     provider: Option<String>,
     #[arg(long, value_enum, default_value_t = StreamMode::Human)]
@@ -282,7 +282,7 @@ enum Command {
     Models {
         #[arg(long)]
         json: bool,
-        /// Query live model catalog for a specific provider (e.g. commandcode, openrouter, openai)
+        /// Query live model catalog for a specific provider (e.g. commandcode, openrouter, trustedrouter, openai)
         #[arg(long)]
         provider: Option<String>,
         /// Case-insensitive substring filter for model IDs
@@ -2259,6 +2259,7 @@ fn classify_exit_code(error: &anyhow::Error) -> ExitCode {
         || combined.contains("missing openai api key")
         || combined.contains("missing anthropic api key")
         || combined.contains("missing openrouter api key")
+        || combined.contains("missing trustedrouter api key")
         || combined.contains("missing alibaba api key")
         || combined.contains("missing custom provider api key")
         || combined.contains("failed to parse config file")

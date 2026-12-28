@@ -51,6 +51,7 @@ impl AcpClient {
             .env_remove("OPENAI_API_KEY")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("OPENROUTER_API_KEY")
+            .env_remove("TRUSTEDROUTER_API_KEY")
             .env_remove("CUSTOM_PROVIDER_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

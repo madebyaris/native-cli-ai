@@ -256,6 +256,18 @@ impl NcaConfig {
             self.provider.openrouter.app_name = Some(app_name);
         }
 
+        if let Some(api_key) = env_val("TRUSTEDROUTER_API_KEY") {
+            self.provider.trustedrouter.api_key = Some(api_key);
+        }
+
+        if let Some(base_url) = env_val("TRUSTEDROUTER_BASE_URL") {
+            self.provider.trustedrouter.base_url = base_url;
+        }
+
+        if let Some(model) = env_val("TRUSTEDROUTER_MODEL") {
+            self.provider.trustedrouter.model = model;
+        }
+
         if let Some(api_key) = env_val("CUSTOM_PROVIDER_API_KEY") {
             self.provider.custom.api_key = Some(api_key);
         }
@@ -333,6 +345,7 @@ impl NcaConfig {
             ProviderKind::OpenAi => self.provider.openai.api_key = Some(key),
             ProviderKind::Anthropic => self.provider.anthropic.api_key = Some(key),
             ProviderKind::OpenRouter => self.provider.openrouter.api_key = Some(key),
+            ProviderKind::TrustedRouter => self.provider.trustedrouter.api_key = Some(key),
             ProviderKind::Custom => self.provider.custom.api_key = Some(key),
             ProviderKind::Alibaba => self.provider.alibaba.api_key = Some(key),
             ProviderKind::CommandCode => {
@@ -348,6 +361,7 @@ impl NcaConfig {
             ProviderKind::OpenAi => self.provider.openai.base_url = base_url,
             ProviderKind::Anthropic => self.provider.anthropic.base_url = base_url,
             ProviderKind::OpenRouter => self.provider.openrouter.base_url = base_url,
+            ProviderKind::TrustedRouter => self.provider.trustedrouter.base_url = base_url,
             ProviderKind::Custom => self.provider.custom.base_url = base_url,
             ProviderKind::Alibaba => self.provider.alibaba.base_url = base_url,
             ProviderKind::CommandCode => self.provider.commandcode.base_url = base_url,
@@ -367,6 +381,7 @@ impl NcaConfig {
         redact_opt(&mut copy.provider.openai.api_key);
         redact_opt(&mut copy.provider.anthropic.api_key);
         redact_opt(&mut copy.provider.openrouter.api_key);
+        redact_opt(&mut copy.provider.trustedrouter.api_key);
         redact_opt(&mut copy.provider.custom.api_key);
         redact_opt(&mut copy.provider.alibaba.api_key);
         copy
@@ -1050,6 +1065,8 @@ pub struct ProviderConfig {
     pub alibaba: AlibabaConfig,
     #[serde(default)]
     pub commandcode: CommandCodeConfig,
+    #[serde(default)]
+    pub trustedrouter: TrustedRouterConfig,
 }
 
 impl Default for ProviderConfig {
@@ -1063,6 +1080,7 @@ impl Default for ProviderConfig {
             custom: CustomProviderConfig::default(),
             alibaba: AlibabaConfig::default(),
             commandcode: CommandCodeConfig::default(),
+            trustedrouter: TrustedRouterConfig::default(),
         }
     }
 }
@@ -1094,6 +1112,9 @@ impl ProviderConfig {
         if let Some(commandcode) = partial.commandcode {
             self.commandcode.merge(commandcode);
         }
+        if let Some(trustedrouter) = partial.trustedrouter {
+            self.trustedrouter.merge(trustedrouter);
+        }
         if let Some(model) = partial.model {
             self.set_model_for_default(model);
         }
@@ -1103,6 +1124,7 @@ impl ProviderConfig {
         match self.default {
             ProviderKind::MiniMax => &self.minimax.model,
             ProviderKind::OpenRouter => &self.openrouter.model,
+            ProviderKind::TrustedRouter => &self.trustedrouter.model,
             ProviderKind::Anthropic => &self.anthropic.model,
             ProviderKind::OpenAi => &self.openai.model,
             ProviderKind::Custom => &self.custom.model,
@@ -1120,6 +1142,7 @@ impl ProviderConfig {
         match provider {
             ProviderKind::MiniMax => self.minimax.model = model,
             ProviderKind::OpenRouter => self.openrouter.model = model,
+            ProviderKind::TrustedRouter => self.trustedrouter.model = model,
             ProviderKind::Anthropic => self.anthropic.model = model,
             ProviderKind::OpenAi => self.openai.model = model,
             ProviderKind::Custom => self.custom.model = model,
@@ -1132,6 +1155,7 @@ impl ProviderConfig {
         match provider {
             ProviderKind::MiniMax => &self.minimax.model,
             ProviderKind::OpenRouter => &self.openrouter.model,
+            ProviderKind::TrustedRouter => &self.trustedrouter.model,
             ProviderKind::Anthropic => &self.anthropic.model,
             ProviderKind::OpenAi => &self.openai.model,
             ProviderKind::Custom => &self.custom.model,
@@ -1144,6 +1168,7 @@ impl ProviderConfig {
         match provider {
             ProviderKind::MiniMax => &self.minimax.base_url,
             ProviderKind::OpenRouter => &self.openrouter.base_url,
+            ProviderKind::TrustedRouter => &self.trustedrouter.base_url,
             ProviderKind::Anthropic => &self.anthropic.base_url,
             ProviderKind::OpenAi => &self.openai.base_url,
             ProviderKind::Custom => &self.custom.base_url,
@@ -1156,6 +1181,7 @@ impl ProviderConfig {
         match provider {
             ProviderKind::MiniMax => &self.minimax.api_key_env,
             ProviderKind::OpenRouter => &self.openrouter.api_key_env,
+            ProviderKind::TrustedRouter => &self.trustedrouter.api_key_env,
             ProviderKind::Anthropic => &self.anthropic.api_key_env,
             ProviderKind::OpenAi => &self.openai.api_key_env,
             ProviderKind::Custom => &self.custom.api_key_env,
@@ -1168,6 +1194,7 @@ impl ProviderConfig {
         match provider {
             ProviderKind::MiniMax => self.minimax.resolve_api_key().is_some(),
             ProviderKind::OpenRouter => self.openrouter.resolve_api_key().is_some(),
+            ProviderKind::TrustedRouter => self.trustedrouter.resolve_api_key().is_some(),
             ProviderKind::Anthropic => self.anthropic.resolve_api_key().is_some(),
             ProviderKind::OpenAi => self.openai.resolve_api_key().is_some(),
             ProviderKind::Custom => self.custom.resolve_api_key().is_some(),
@@ -1194,17 +1221,19 @@ pub enum ProviderKind {
     OpenAi,
     Alibaba,
     CommandCode,
+    TrustedRouter,
     Custom,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 7] = [
+    pub const ALL: [ProviderKind; 8] = [
         ProviderKind::MiniMax,
         ProviderKind::OpenAi,
         ProviderKind::Anthropic,
         ProviderKind::OpenRouter,
         ProviderKind::Alibaba,
         ProviderKind::CommandCode,
+        ProviderKind::TrustedRouter,
         ProviderKind::Custom,
     ];
 
@@ -1215,6 +1244,7 @@ impl ProviderKind {
             "openai" | "open-ai" | "gpt" => Some(Self::OpenAi),
             "anthropic" | "claude" => Some(Self::Anthropic),
             "openrouter" | "open-router" => Some(Self::OpenRouter),
+            "trustedrouter" | "trusted-router" => Some(Self::TrustedRouter),
             "alibaba" | "dashscope" | "qwen" => Some(Self::Alibaba),
             "commandcode" | "command-code" | "command_code" | "command code" | "cmd" => {
                 Some(Self::CommandCode)
@@ -1227,6 +1257,7 @@ impl ProviderKind {
     fn from_env(value: &str) -> Self {
         match value.to_ascii_lowercase().as_str() {
             "openrouter" => Self::OpenRouter,
+            "trustedrouter" => Self::TrustedRouter,
             "anthropic" => Self::Anthropic,
             "openai" => Self::OpenAi,
             "alibaba" | "dashscope" | "qwen" => Self::Alibaba,
@@ -1240,6 +1271,7 @@ impl ProviderKind {
         match self {
             ProviderKind::MiniMax => "MiniMax",
             ProviderKind::OpenRouter => "OpenRouter",
+            ProviderKind::TrustedRouter => "TrustedRouter",
             ProviderKind::Anthropic => "Anthropic",
             ProviderKind::OpenAi => "OpenAI",
             ProviderKind::Alibaba => "Alibaba",
@@ -1253,6 +1285,7 @@ impl ProviderKind {
         match self {
             ProviderKind::MiniMax => "minimax",
             ProviderKind::OpenRouter => "openrouter",
+            ProviderKind::TrustedRouter => "trustedrouter",
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::OpenAi => "openai",
             ProviderKind::Alibaba => "alibaba",
@@ -1532,6 +1565,51 @@ impl OpenRouterConfig {
         }
         if let Some(app_name) = partial.app_name {
             self.app_name = Some(app_name);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedRouterConfig {
+    pub api_key_env: String,
+    pub api_key: Option<String>,
+    pub base_url: String,
+    pub model: String,
+    pub temperature: f32,
+}
+
+impl Default for TrustedRouterConfig {
+    fn default() -> Self {
+        Self {
+            api_key_env: "TRUSTEDROUTER_API_KEY".into(),
+            api_key: None,
+            base_url: "https://api.trustedrouter.com".into(),
+            model: "openai/gpt-6-luna".into(),
+            temperature: 0.7,
+        }
+    }
+}
+
+impl TrustedRouterConfig {
+    pub fn resolve_api_key(&self) -> Option<String> {
+        resolve_api_key_value(&self.api_key, &self.api_key_env)
+    }
+
+    fn merge(&mut self, partial: PartialTrustedRouterConfig) {
+        if let Some(api_key_env) = partial.api_key_env {
+            self.api_key_env = api_key_env;
+        }
+        if let Some(api_key) = partial.api_key {
+            self.api_key = Some(api_key);
+        }
+        if let Some(base_url) = partial.base_url {
+            self.base_url = base_url;
+        }
+        if let Some(model) = partial.model {
+            self.model = model;
+        }
+        if let Some(temperature) = partial.temperature {
+            self.temperature = temperature;
         }
     }
 }
@@ -2215,6 +2293,7 @@ struct PartialProviderConfig {
     custom: Option<PartialCustomProviderConfig>,
     alibaba: Option<PartialAlibabaConfig>,
     commandcode: Option<PartialCommandCodeConfig>,
+    trustedrouter: Option<PartialTrustedRouterConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -2273,6 +2352,15 @@ struct PartialOpenRouterConfig {
     temperature: Option<f32>,
     site_url: Option<String>,
     app_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct PartialTrustedRouterConfig {
+    api_key_env: Option<String>,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    temperature: Option<f32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -2392,6 +2480,7 @@ fn default_model_aliases() -> BTreeMap<String, String> {
         ("claude".into(), "claude-sonnet-5-5".into()),
         ("claude-sonnet".into(), "claude-sonnet-5-5".into()),
         ("openrouter".into(), "openai/gpt-6-luna".into()),
+        ("trustedrouter".into(), "openai/gpt-6-luna".into()),
         ("alibaba".into(), "qwen2.5-coder-32b-instruct".into()),
         ("qwen".into(), "qwen2.5-coder-32b-instruct".into()),
         ("dashscope".into(), "qwen2.5-coder-32b-instruct".into()),
@@ -2537,6 +2626,43 @@ mod tests {
             ProviderCompatibility::Anthropic
         );
         assert_eq!(config.model.default_model, "anthropic/claude-3.7-sonnet");
+    }
+
+    #[test]
+    fn trustedrouter_reads_its_env_vars_and_config_section() {
+        let _guard = EnvGuard::set(&[
+            ("NCA_DEFAULT_PROVIDER", Some("trustedrouter")),
+            ("TRUSTEDROUTER_API_KEY", Some("trustedrouter-key")),
+            ("TRUSTEDROUTER_MODEL", Some("anthropic/claude-sonnet-5.5")),
+        ]);
+        let partial: PartialNcaConfig =
+            toml::from_str("[provider.trustedrouter]\nmodel = \"from-file\"\ntemperature = 0.2\n")
+                .expect("parse");
+        let mut config = NcaConfig::default();
+        config.merge(partial);
+        assert_eq!(config.provider.trustedrouter.model, "from-file");
+        config.apply_env();
+
+        assert_eq!(config.provider.default, ProviderKind::TrustedRouter);
+        assert_eq!(config.model.default_model, "anthropic/claude-sonnet-5.5");
+        assert_eq!(config.provider.trustedrouter.temperature, 0.2);
+        assert_eq!(
+            config.provider.api_key_env_for(ProviderKind::TrustedRouter),
+            "TRUSTEDROUTER_API_KEY"
+        );
+        assert_eq!(
+            config.provider.trustedrouter.resolve_api_key().as_deref(),
+            Some("trustedrouter-key")
+        );
+        assert_eq!(
+            config
+                .redacted_for_display()
+                .provider
+                .trustedrouter
+                .api_key
+                .as_deref(),
+            Some("[REDACTED]")
+        );
     }
 
     struct EnvGuard {
@@ -2885,6 +3011,7 @@ onboarding_completed = true
         config.provider.custom.api_key_env = "__NCA_TEST_NONE__".into();
         config.provider.alibaba.api_key_env = "__NCA_TEST_NONE__".into();
         config.provider.commandcode.api_key_env = "__NCA_TEST_NONE__".into();
+        config.provider.trustedrouter.api_key_env = "__NCA_TEST_NONE__".into();
         config
     }
 

@@ -104,7 +104,7 @@ nca run --raw [OPTIONS] [PROMPT]
 |------|-------|------|---------|-------------|
 | `--prompt` | — | string | — | The task or prompt text (optional when passing positional `[PROMPT]` or `-p`) |
 | `--payload` | `-p` | path | — | OpenAI-style JSON payload file (`messages` array or object) for `--raw` mode |
-| `--provider` | — | string | config | Override active provider (e.g. `commandcode`, `openai`, `anthropic`, `openrouter`) |
+| `--provider` | — | string | config | Override active provider (e.g. `commandcode`, `openai`, `anthropic`, `openrouter`, `trustedrouter`) |
 | `--model` | `-m` | string[] | config | Override model; repeatable in `--raw` mode (`-m model1 -m model2`) |
 | `--raw` | — | flag | false | Raw completion mode: no agent system prompt, no workspace context, no tools |
 | `--system` | — | string/path | — | System prompt text or path to a file (`--raw` mode) |
